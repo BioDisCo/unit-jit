@@ -22,9 +22,16 @@ import libcst as cst
 import numpy as np
 from pint import Quantity, Unit, UnitRegistry
 
-from ._admission import CallableBinding, immutable_default, native_scalar, plain_storage
+from ._admission import (
+    CallableBinding,
+    immutable_default,
+    native_scalar,
+    original_function,
+    plain_storage,
+)
 from ._calls import FUNCTIONS, METHODS
 from ._dispatch import DispatchBinding, QuantityDispatch
+from ._rewrite import FunctionSource
 from ._scope import LexicalBindings, conversion_scale
 from ._values import (
     _SENTINEL,
@@ -100,24 +107,24 @@ class _Binding:
 class _InferenceContext:
     """Dependencies and recursion state shared by an entire inference traversal."""
 
+    sources: dict[Callable[..., Any], FunctionSource] = field(default_factory=dict)
     active: set[Callable[..., Any]] = field(default_factory=set)
     callees: set[Callable[..., Any]] = field(default_factory=set)
     bindings: list[_Binding | DispatchBinding | CallableBinding] = field(default_factory=list)
-    plain_callees: set[Callable[..., Any]] = field(default_factory=set)
     array_inputs: bool = False
     units: dict[tuple[Any, ...], Any] = field(default_factory=dict)
-    unit_origins: dict[int, Any] = field(default_factory=dict)
+    registry: Any = None
     quantity_sources: dict[int, Any] = field(default_factory=dict)
 
     def canonical_unit(self, unit: Any, registry: Any) -> QuantityValue:
         """Intern equivalent abstract units using their verified registry origin."""
         if isinstance(unit, QuantityValue):
             unit = unit.unit
-        key = (id(registry), tuple(sorted(unit.dimensionality.items())))
-        canonical = self.units.setdefault(key, QuantityValue(unit))
-        # Keep canonical units and their original registries alive during inference.
-        self.unit_origins[id(canonical)] = registry
-        return canonical
+        if self.registry is not None and registry is not self.registry:
+            raise _Unsupported("multiple quantity registries require original execution")
+        self.registry = registry
+        key = tuple(sorted(unit.dimensionality.items()))
+        return self.units.setdefault(key, QuantityValue(unit))
 
 
 # All methods on np.random.Generator that return plain (dimensionless) int/float/ndarray.
@@ -235,19 +242,31 @@ class _UnitInferrer:
         env: dict[str, Any],
         ureg_vars: dict[str, UnitRegistry],
         module_globals: dict[str, Any],
+        source: FunctionSource,
         param_objects: dict[str, Any] | None = None,
         context: _InferenceContext | None = None,
         bindings: LexicalBindings | None = None,
+        builtin_namespace: dict[str, Any] | None = None,
     ) -> None:
+        self.source = source
         self.env: dict[str, AbstractValue] = dict(env)
         self.ureg_vars = ureg_vars
         self.module_globals = module_globals
+        self.builtins = vars(builtins) if builtin_namespace is None else builtin_namespace
         self.param_objects: dict[str, Any] = param_objects or {}
         self._return: Any = _SENTINEL  # _SENTINEL = no return seen yet
         self.context = context or _InferenceContext()
         self._loop_depth = 0
         self._checked: set[int] = set()
         self.bindings = bindings
+
+    def _global_or_builtin(self, name: str) -> Any:
+        value = self.module_globals.get(name, _UNKNOWN)
+        self.context.bindings.append(_Binding(self.module_globals, name, value))
+        if value is _UNKNOWN:
+            value = self.builtins.get(name, _UNKNOWN)
+            self.context.bindings.append(_Binding(self.builtins, name, value))
+        return value
 
     def _external(self, node: Any) -> bool:
         root = node
@@ -595,7 +614,22 @@ class _UnitInferrer:
                 return _UNKNOWN
             return container
         if isinstance(node, cst.Lambda):
-            return LambdaValue(node)
+            params = node.params
+            if (
+                params.posonly_params
+                or params.kwonly_params
+                or isinstance(params.star_arg, cst.Param)
+                or params.star_kwarg
+            ):
+                raise _Unsupported("unsupported lambda parameters")
+            defaults = {
+                p.name.value: self._expr(p.default) for p in params.params if p.default is not None
+            }
+            if any(
+                isinstance(v, (SequenceValue, ObjectValue, LambdaValue)) for v in defaults.values()
+            ):
+                raise _Unsupported("mutable lambda defaults require original execution")
+            return LambdaValue(node, defaults)
         return _UNKNOWN
 
     def _get_obj_map(self, node: Any) -> dict[str, Any] | None:
@@ -615,22 +649,36 @@ class _UnitInferrer:
         if name == "magnitude":
             if isinstance(node.value, cst.Call) and isinstance(node.value.func, cst.Attribute):
                 method = node.value.func.attr.value
-                if method == "to_base_units":
+                if method == "to_base_units" and not node.value.args:
                     self._expr(node.value)
+                    self.source.replace(node, node.value)
                     return PLAIN
-                if method == "to" and len(node.value.args) == 1:
+                if (
+                    method == "to"
+                    and len(node.value.args) == 1
+                    and not node.value.args[0].star
+                    and node.value.args[0].keyword is None
+                ):
                     self._checked.add(id(node.value))
                     self._reference(node.value.func)
                     receiver = self._expr(node.value.func.value)
                     destination = self._expr(node.value.args[0].value)
-                    if (
-                        self.bindings is None
-                        or conversion_scale(node.value.args[0].value, self.ureg_vars, self.bindings)
-                        is None
-                    ):
+                    scale = conversion_scale(
+                        node.value.args[0].value, self.ureg_vars, self.bindings
+                    )
+                    if scale is None:
                         raise _Unsupported("conversion target lacks a static unit-scale proof")
-                    if not _same_unit(receiver, destination):
+                    if not isinstance(receiver, QuantityValue) or not _same_unit(
+                        receiver, destination
+                    ):
                         raise _Unsupported("incompatible explicit unit conversion")
+                    self.source.replace(
+                        node,
+                        cst.BinaryOperation(
+                            node.value.func.value, cst.Divide(), cst.Float(repr(scale))
+                        ),
+                        parenthesize=True,
+                    )
                     return PLAIN
             raise _Unsupported("bare magnitude observes the original unit scale")
         if isinstance(node.value, cst.Name):
@@ -645,7 +693,9 @@ class _UnitInferrer:
                     self.context.quantity_sources[id(quantity)] = quantity
                     if not getattr(quantity, "_is_multiplicative", True):
                         raise _Unsupported("unit constants require multiplicative conversion")
-                    return self.context.canonical_unit(quantity.to_base_units().units, reg_inst)
+                    base = quantity.to_base_units()
+                    self.source.replace(node, cst.Float(repr(float(base.magnitude))))
+                    return self.context.canonical_unit(base.units, reg_inst)
                 except Exception:  # noqa: BLE001 — Pint raises varied types for unknown unit names
                     pass
         obj_map = self._get_obj_map(node.value)
@@ -679,6 +729,7 @@ class _UnitInferrer:
             unit = self._expr(node.func.value)
             if not isinstance(unit, QuantityValue):
                 raise _Unsupported("to_base_units requires a quantity")
+            self.source.replace(node, node.func.value)
             return unit
 
         # x.to(unit) -> unit of the argument
@@ -689,7 +740,8 @@ class _UnitInferrer:
         if (
             isinstance(node.func, cst.Name)
             and node.func.value == "cast"
-            and len(node.args) >= 2
+            and len(node.args) == 2
+            and all(a.keyword is None and not a.star for a in node.args)
             and isinstance(node.args[0].value, cst.SimpleString)
             and "Quantity" in node.args[0].value.value
         ):
@@ -697,7 +749,9 @@ class _UnitInferrer:
                 raise _Unsupported("cast must refer to typing.cast")
             self.context.bindings.append(_Binding(self.module_globals, "cast", cast))
             self._expr(node.args[0].value)
-            return self._expr(node.args[1].value)
+            value = self._expr(node.args[1].value)
+            self.source.replace(node, node.args[1].value, parenthesize=True, optional=True)
+            return value
 
         all_units = [self._expr(a.value) for a in node.args]
         if any(a.star for a in node.args):
@@ -774,34 +828,36 @@ class _UnitInferrer:
                 if method_name in getattr(obj, "__dict__", {}):
                     raise _Unsupported("instance overrides require their own callable plan")
                 self.context.bindings.append(_Binding(type(obj), method_name, method))
-                original = getattr(method, "__wrapped__", method)
+                original = original_function(method)
                 if inspect.isfunction(original):
                     return self._lazy_infer_callee(
-                        functools.partial(original, obj), node, method is original
+                        functools.partial(original, obj),
+                        node,
+                        wrapper=method if method is not original else None,
                     )
 
         callee = self.module_globals.get(func_name) if self._external(node.func) else None
-        original = getattr(callee, "__wrapped__", callee)
+        original = original_function(callee)
         if inspect.isfunction(original) or isinstance(original, functools.partial):
             self.context.bindings.append(_Binding(self.module_globals, func_name, callee))
-            return self._lazy_infer_callee(original, node, callee is original)
+            return self._lazy_infer_callee(
+                original, node, wrapper=callee if callee is not original else None
+            )
 
         # Lambda stored in env from an assignment — infer it with the call-site args.
         if isinstance(node.func, cst.Name):
             env_val = self.env.get(node.func.value)
             if isinstance(env_val, LambdaValue):
-                return self._infer_stored_lambda(env_val.node, node)
+                return self._infer_stored_lambda(env_val, node)
 
         if func_name in FUNCTIONS:
             if not self._external(node.func):
                 raise _Unsupported("callable is locally bound")
             parts = func_name.split(".")
             expected = {"np": np, "math": math}.get(parts[0], getattr(builtins, parts[0], None))
-            actual = self.module_globals.get(parts[0], getattr(builtins, parts[0], None))
+            actual = self._global_or_builtin(parts[0])
             if parts[0] in self.env or expected is not actual:
                 raise _Unsupported("known function name has been rebound")
-            owner = self.module_globals if parts[0] in self.module_globals else builtins
-            self.context.bindings.append(_Binding(owner, parts[0], actual))
             for part in parts[1:]:
                 value = getattr(actual, part, _UNKNOWN)
                 self.context.bindings.append(_Binding(actual, part, value))
@@ -813,13 +869,8 @@ class _UnitInferrer:
             )
 
         if func_name == "range":
-            if (
-                not self._external(node.func)
-                or self.module_globals.get("range", range) is not range
-            ):
+            if not self._external(node.func) or self._global_or_builtin("range") is not range:
                 raise _Unsupported("range is locally bound or rebound")
-            owner = self.module_globals if "range" in self.module_globals else builtins
-            self.context.bindings.append(_Binding(owner, "range", range))
             if any(u is not PLAIN for u in all_units):
                 raise _Unsupported("range requires plain integer arguments")
             return PLAIN
@@ -847,28 +898,22 @@ class _UnitInferrer:
 
         return _UNKNOWN
 
-    def _infer_stored_lambda(self, lambda_node: cst.Lambda, call_node: cst.Call) -> AbstractValue:
-        """Infer the return unit of a lambda stored in a local variable at the call site.
-
-        Binds the lambda's parameters to the call-site argument units (positional from
-        call_node, defaults from the lambda's default-value CST nodes evaluated in the
-        current env), then evaluates the lambda body in that child scope.
-        """
-        pos_units = [self._expr(a.value) for a in call_node.args if a.keyword is None]
-        kw_units = {
-            a.keyword.value: self._expr(a.value) for a in call_node.args if a.keyword is not None
-        }
-
-        child_env = dict(self.env)
-        for i, param in enumerate(lambda_node.params.params):
-            pname = param.name.value
-            if pname in kw_units:
-                child_env[pname] = kw_units[pname]
-            elif i < len(pos_units):
-                child_env[pname] = pos_units[i]
-            elif param.default is not None:
-                # Default is a CST expression in the enclosing scope — evaluate it there.
-                child_env[pname] = self._expr(param.default)
+    def _infer_stored_lambda(self, function: LambdaValue, call_node: cst.Call) -> AbstractValue:
+        """Bind call-site arguments to defaults captured when the lambda was created."""
+        lambda_node = function.node
+        signature = inspect.Signature(
+            inspect.Parameter(
+                param.name.value,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                default=function.defaults.get(param.name.value, inspect.Parameter.empty),
+            )
+            for param in lambda_node.params.params
+        )
+        positional = [self._expr(a.value) for a in call_node.args if a.keyword is None]
+        keywords = {a.keyword.value: self._expr(a.value) for a in call_node.args if a.keyword}
+        bound = signature.bind(*positional, **keywords)
+        bound.apply_defaults()
+        child_env = {**self.env, **bound.arguments}
 
         saved_env = self.env
         self.env = child_env
@@ -878,7 +923,7 @@ class _UnitInferrer:
             self.env = saved_env
 
     def _lazy_infer_callee(
-        self, inner_func: Any, node: cst.Call, plain: bool = False
+        self, inner_func: Any, node: cst.Call, *, wrapper: Callable | None
     ) -> AbstractValue:
         """Infer all callees with one argument-binding path and shared recursion state."""
 
@@ -891,7 +936,7 @@ class _UnitInferrer:
                     return unit.cls._make(values)
                 return values if unit.kind == "list" else tuple(values)
             if isinstance(unit, QuantityValue):
-                return unit._REGISTRY.Quantity(1.0, unit.unit)
+                return self.context.registry.Quantity(1.0, unit.unit)
             raise _Unsupported("callee argument has no concrete unit representation")
 
         def argument(arg: cst.Arg) -> Any:
@@ -912,7 +957,7 @@ class _UnitInferrer:
                 positional.append(value)
             else:
                 keywords[arg.keyword.value] = value
-        if plain:
+        if wrapper is None:
             partial = inner_func
             while isinstance(partial, functools.partial):
                 self.context.bindings.append(CallableBinding.capture(partial))
@@ -944,9 +989,11 @@ class _UnitInferrer:
         original = inner_func
         while isinstance(original, functools.partial):
             original = original.func
-        self.context.callees.add(original)
-        if plain:
-            self.context.plain_callees.add(original)
+        if wrapper is None:
+            if self.context.sources[original].requires_rewrite:
+                raise _Unsupported(f"plain callee {original.__qualname__} requires rewriting")
+        else:
+            self.context.callees.add(wrapper)
         return inferred
 
     def _resolve_name(self, node: Any) -> str:
@@ -958,18 +1005,9 @@ class _UnitInferrer:
         return ""
 
     def _binop(self, op: Any, left: Any, right: Any, right_node: Any = None) -> AbstractValue:
-        operands = [unit for unit in (left, right) if isinstance(unit, QuantityValue)]
-        origins = [self.context.unit_origins.get(id(unit)) for unit in operands]
-        known_origins = [origin for origin in origins if origin is not None]
-        if known_origins and any(origin is not known_origins[0] for origin in known_origins):
-            raise _Unsupported("arithmetic combines different registry origins")
         result = self._binop_impl(op, left, right, right_node)
-        if (
-            isinstance(result, QuantityValue)
-            and origins
-            and all(origin is not None for origin in origins)
-        ):
-            return self.context.canonical_unit(result, origins[0])
+        if isinstance(result, QuantityValue) and self.context.registry is not None:
+            return self.context.canonical_unit(result, self.context.registry)
         return result
 
     def _binop_impl(self, op: Any, left: Any, right: Any, right_node: Any = None) -> AbstractValue:
@@ -1039,12 +1077,15 @@ class _UnitInferrer:
 # ---------------------------------------------------------------------------
 
 
-def _strip_decorators(src: str) -> str:
-    """Remove leading decorator lines from a function's source before rewriting."""
-    lines = src.splitlines()
-    while lines and lines[0].lstrip().startswith("@"):
-        lines.pop(0)
-    return "\n".join(lines)
+def _source_tree(func: Callable[..., Any]) -> cst.Module:
+    """Parse the actual definition and remove its complete decorator list."""
+    if hasattr(func, "__wrapped__"):
+        raise _Unsupported("third-party decorators require original dispatch")
+    tree = cst.parse_module(textwrap.dedent(inspect.getsource(func)))
+    if tree.body and isinstance(tree.body[0], cst.FunctionDef):
+        definition = tree.body[0].with_changes(decorators=())
+        tree = tree.with_changes(body=[definition, *tree.body[1:]])
+    return tree
 
 
 class _LambdaFinder(cst.CSTTransformer):
@@ -1105,8 +1146,10 @@ def infer_return_units(
     context.active.add(func)
     context.bindings.append(CallableBinding.capture(func))
     try:
-        src = textwrap.dedent(_strip_decorators(inspect.getsource(func)))
-        tree = cst.parse_module(src)
+        if func not in context.sources:
+            context.sources[func] = FunctionSource(_source_tree(func))
+        source = context.sources[func]
+        tree = source.tree
         func_node: cst.FunctionDef | None = None
         lambda_node: cst.Lambda | None = None
         if tree.body and isinstance(tree.body[0], cst.FunctionDef):
@@ -1130,9 +1173,11 @@ def infer_return_units(
             env,
             ureg_vars,
             module_globals,
+            source,
             param_objects,
             context,
             LexicalBindings(tree, func.__code__.co_freevars),
+            func.__builtins__,
         )
         inferred = (
             inferrer.infer(func_node)
@@ -1148,31 +1193,7 @@ def infer_return_units(
             # so return unit cannot be determined; JIT will be disabled for this function.
             return _SENTINEL, None
 
-        _find_reg_visited: set[int] = set()
-
-        def _find_reg(arg: Any) -> Any:
-            if isinstance(arg, _QUANTITY_TYPES):
-                return getattr(arg, "_REGISTRY", None)  # noqa: SLF001
-            arg_id = id(arg)
-            if arg_id in _find_reg_visited:
-                return None
-            _find_reg_visited.add(arg_id)
-            if isinstance(arg, (list, tuple)):
-                return next((r for el in arg if (r := _find_reg(el)) is not None), None)
-            # Fall back to scanning object attributes (e.g. a dataclass / BCRN instance).
-            try:
-                for v in vars(arg).values():
-                    r = _find_reg(v)
-                    if r is not None:
-                        return r
-            except TypeError:
-                pass
-            return None
-
-        reg = next((r for a in args if (r := _find_reg(a)) is not None), None)
-        reg = reg or next((r for v in kwargs.values() if (r := _find_reg(v)) is not None), None)
-        reg = reg or next(iter(ureg_vars.values()), default_ureg)
-        return inferred, reg
+        return inferred, context.registry if context.registry is not None else default_ureg
     except TypeError:
         raise
     except Exception as exc:

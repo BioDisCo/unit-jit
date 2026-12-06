@@ -3,9 +3,8 @@
 Model: simple exponential decay
     dx/dt = -delta * x
 
-The decorated simulate() calls model.rate() inside the loop. Because rate()
-is also decorated with @unit_jit, the inner calls run as pure floats once
-the outermost boundary is established, incurring no Pint overhead per step.
+The decorated simulate() calls the model's ordinary rate() method on stripped
+arguments. The plain Pint baseline calls the same method on quantities.
 """
 
 import time
@@ -13,12 +12,11 @@ import time
 import numpy as np
 from pint import Quantity, UnitRegistry
 
-from unit_jit import unit_jit
+from unit_jit import prepare, unit_jit
 
 ureg: UnitRegistry = UnitRegistry()
 
 
-@unit_jit
 class DecayModel:
     alpha: Quantity  # production rate  [mol/L/s]
     delta: Quantity  # degradation rate [1/s]
@@ -63,8 +61,7 @@ if __name__ == "__main__":
     N = 600
     repeats = 300
 
-    # First call: unit inference + compilation; already fast from here on.
-    simulate(model, x0, dt, N)
+    prepare(simulate, model, x0, dt, N)
 
     t0 = time.perf_counter()
     for _ in range(repeats):

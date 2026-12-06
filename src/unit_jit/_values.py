@@ -135,6 +135,7 @@ class SequenceValue:
 @dataclass(slots=True)
 class LambdaValue:
     node: cst.Lambda
+    defaults: dict[str, AbstractValue]
 
 
 # ---------------------------------------------------------------------------

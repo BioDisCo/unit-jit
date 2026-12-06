@@ -3,7 +3,7 @@
 import numpy as np
 from pint import Quantity, UnitRegistry
 
-from unit_jit import get_rewritten_source, unit_jit
+from unit_jit import get_rewritten_source, prepare, unit_jit
 
 ureg = UnitRegistry()
 
@@ -27,29 +27,33 @@ def _identity(x: Quantity) -> Quantity:
 
 
 def test_get_rewritten_source_returns_string():
+    prepare(_decay, 10 * ureg.s)
     src = get_rewritten_source(_decay)
     assert isinstance(src, str)
     assert len(src) > 0
 
 
-def test_get_rewritten_source_triggers_compilation():
-    """get_rewritten_source compiles the module even without a prior call."""
+def test_get_rewritten_source_after_preparation():
+    prepare(_identity, 1 * ureg.m)
     src = get_rewritten_source(_identity)
     assert isinstance(src, str)
 
 
 def test_ureg_units_replaced_by_floats():
     """ureg.s, ureg.mol, ureg.L should all be replaced by SI float literals."""
+    prepare(_decay, 10 * ureg.s)
     src = get_rewritten_source(_decay)
     assert "ureg" not in src
 
 
 def test_magnitude_stripped():
+    prepare(_decay, 10 * ureg.s)
     src = get_rewritten_source(_decay)
     assert ".magnitude" not in src
 
 
 def test_to_base_units_stripped():
+    prepare(_decay, 10 * ureg.s)
     src = get_rewritten_source(_decay)
     assert ".to_base_units()" not in src
 
@@ -58,5 +62,6 @@ def test_function_body_still_valid_python():
     """The rewritten source must be parseable Python."""
     import ast
 
+    prepare(_decay, 10 * ureg.s)
     src = get_rewritten_source(_decay)
     ast.parse(src)  # raises SyntaxError if invalid

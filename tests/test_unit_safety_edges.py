@@ -16,9 +16,8 @@ gain = 2
 
 @pytest.fixture(autouse=True)
 def fresh_inference(monkeypatch):
-    prefix = f"{__name__}::"
     monkeypatch.setattr(
-        runtime, "_states", {k: v for k, v in runtime._states.items() if not k.startswith(prefix)}
+        runtime, "_states", {k: v for k, v in runtime._states.items() if k.__module__ != __name__}
     )
 
 

@@ -18,9 +18,8 @@ ureg = UnitRegistry()
 
 @pytest.fixture(autouse=True)
 def fresh_inference(monkeypatch):
-    prefix = f"{__name__}::"
     monkeypatch.setattr(
-        runtime, "_states", {k: v for k, v in runtime._states.items() if not k.startswith(prefix)}
+        runtime, "_states", {k: v for k, v in runtime._states.items() if k.__module__ != __name__}
     )
 
 
@@ -442,9 +441,8 @@ def default_value(x=make_default()):
     return x * 2
 
 
-def test_rewriting_does_not_reexecute_default_expressions(monkeypatch):
+def test_rewriting_does_not_reexecute_default_expressions():
     previous = _default_calls
-    monkeypatch.delitem(runtime._compiled, __name__, raising=False)
     with expect_execution(default_value):
         assert_quantity(default_value(), 4 * ureg.cm)
         assert _default_calls == previous

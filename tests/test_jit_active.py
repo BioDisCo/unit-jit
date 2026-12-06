@@ -6,7 +6,6 @@ from _jit_state import jit_active as _jit_active
 from _jit_state import jit_disabled as _jit_disabled
 from pint import Quantity, UnitRegistry
 
-import unit_jit as _uj
 from unit_jit import get_rewritten_source, trace_execution, unit_jit
 
 ureg = UnitRegistry()
@@ -23,11 +22,6 @@ def _scalar(d: Quantity, t: Quantity) -> Quantity:
 def test_scalar_jit_active():
     with expect_execution(_scalar):
         _scalar(10 * ureg.m, 2 * ureg.s)
-
-
-def test_scalar_module_compiled():
-    _scalar(10 * ureg.m, 2 * ureg.s)
-    assert _scalar.__module__ in _uj._compiled
 
 
 def test_scalar_source_rewritten():
@@ -142,10 +136,7 @@ def test_input_args_jit_active_before_explicit_call():
         def _input_args_fn(d: Quantity, t: Quantity) -> Quantity:
             return d / t
 
-    assert len(trace.calls) == 1
-    assert trace.calls[0].path == "fast"
-    assert trace.calls[0].arguments == {"d": 1, "t": 1}
-    assert trace.calls[0].result == 1
+    assert trace.calls == []
 
     # No explicit call: inference ran during decoration via input_args.
     assert _jit_active(_input_args_fn)

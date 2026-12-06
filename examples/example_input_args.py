@@ -1,12 +1,8 @@
 """Pre-compilation with input_args.
 
-By default, unit inference runs on the first call. Pass input_args to the
-decorator to trigger it at decoration time instead, so every subsequent call
-is immediately fast: no inference overhead on the first real call.
-
-Two cases are shown:
-  - scalar Quantity arguments
-  - Quantity wrapping a NumPy array
+For functions you own, input_args prepares the scalar or array specialization
+during decoration. The body runs on the first real call. For imported functions
+and explicit preparation of bound methods, see example_existing_code.py.
 """
 
 import numpy as np

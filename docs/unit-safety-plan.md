@@ -6,7 +6,7 @@ shared mechanisms rather than special cases for individual failing examples.
 
 ## Current architecture
 
-- Runtime specialization has one source of truth: `_states` maps a function key
+- Runtime specialization has one source of truth: `_states` maps each wrapper
   to either `_Plan` (compiled callable, return value, registry, boundary schema
   and dependencies) or `_Fallback` (reason). Public status predicates derive
   their answers from this mapping. Per-call fallback does not replace a valid
@@ -20,6 +20,10 @@ shared mechanisms rather than special cases for individual failing examples.
   unit algebra. `_inferrer.py` handles syntax, lexical resolution, control flow
   and dependency collection. Every expression must produce an explicit domain
   value; the independent syntax audit additionally rejects missed subexpressions.
+- Inference records approved replacements on each function's parsed CST.
+  `_rewrite.py` applies these edits to generate the executable source for the
+  specialization. Plain helpers must be able to run on the prepared arguments
+  with their existing bodies.
 - `_prepared()` owns the conversion memo and restoration journal for both inner
   and outer invocations. Only the outer invocation establishes the fast execution
   context and wraps the final result. The public execution observer remains at

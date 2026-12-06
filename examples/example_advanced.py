@@ -4,7 +4,7 @@ Mirrors the structure of real biological models:
   - Params dataclass with Pint Quantity fields
   - Module-level helper called from a class method (inner @unit_jit call,
     no double boundary conversion)
-  - Class method with self.params.* Quantity attribute access via proxy
+  - Class method with self.params.* Quantity attributes converted at the call boundary
 
 The model: Ornstein-Uhlenbeck process for mRNA concentration.
   dmRNA = (alpha - delta * mRNA) dt + sigma * sqrt(dt) * N(0,1)
@@ -22,7 +22,7 @@ from typing import cast
 import numpy as np
 from pint import Quantity, UnitRegistry
 
-from unit_jit import unit_jit
+from unit_jit import prepare, unit_jit
 
 ureg: UnitRegistry = UnitRegistry()
 
@@ -35,8 +35,7 @@ class Params:
     dt: Quantity  # timestep            [s]
 
 
-# Module-level helper, compiled together with Model.drift and Model.noise on first call.
-# When invoked from Model.noise, boundary conversion is skipped: args are already SI floats.
+# Inference reaches this helper through Model.simulate and Model.noise.
 
 
 @unit_jit
@@ -67,9 +66,8 @@ class Model:
         return _ou_noise(rng, self.params.sigma, self.params.dt)  # type: ignore[return-value]
 
     @unit_jit
-    def simulate(self, n_steps: int, seed: int = 0) -> np.ndarray:
-        """Euler-Maruyama trajectory. Returns mRNA concentrations [mol/L]."""
-        rng = np.random.default_rng(seed)
+    def simulate(self, n_steps: int, rng: np.random.Generator) -> np.ndarray:
+        """Euler-Maruyama trajectory. Returns base-unit concentration magnitudes [mol/m³]."""
         mrna: Quantity = self.params.alpha / self.params.delta  # steady-state mean
         trajectory = np.empty(n_steps)
         for i in range(n_steps):
@@ -91,12 +89,12 @@ if __name__ == "__main__":
     N = 500
     repeats = 300
 
-    model.simulate(N)  # first call: unit inference + compilation
+    simulate = prepare(model.simulate, N, np.random.default_rng(0))
 
     t0 = time.perf_counter()
     for _ in range(repeats):
-        model.simulate(N)
+        simulate(N, np.random.default_rng(0))
     t_fast = time.perf_counter() - t0
 
-    print(f"unit_fast: {t_fast:.3f} s  ({repeats} × {N} steps)")
+    print(f"unit_jit: {t_fast:.3f} s  ({repeats} × {N} steps)")
     print(f"  → {t_fast / repeats * 1e3:.2f} ms / trajectory")

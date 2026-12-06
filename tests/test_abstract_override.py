@@ -11,7 +11,7 @@ Feature A — abstract method override lazy inference:
 
 Feature B — __init_subclass__ auto-compile:
   Mirrors the bcrnnoise BCRN pattern: __init_subclass__ wraps each concrete
-  subclass __init__ to call unit_jit.compile(self) immediately after
+  subclass __init__ to prepare self.scale immediately after
   construction.  This pre-warms all @unit_jit methods on the instance so the
   first real simulation call pays zero lazy-inference overhead.
 """
@@ -26,8 +26,7 @@ from _jit_state import expect_execution
 from pint import Quantity, UnitRegistry
 
 import unit_jit as _uj
-from unit_jit import compile as unit_jit_compile
-from unit_jit import unit_jit
+from unit_jit import prepare, unit_jit
 
 ureg = UnitRegistry()
 
@@ -154,7 +153,7 @@ def test_jit_override_jit_active():
 
 
 class _AutoCompileBase:
-    """Mirrors bcrnnoise.BCRN.__init_subclass__: compile(self) after construction."""
+    """Mirrors bcrnnoise.BCRN.__init_subclass__: prepare a bound method after construction."""
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
@@ -164,13 +163,13 @@ class _AutoCompileBase:
             @functools.wraps(orig_init)
             def _init_with_compile(self: _AutoCompileBase, *args: object, **kw: object) -> None:
                 orig_init(self, *args, **kw)  # type: ignore[misc]
-                unit_jit_compile(self)
+                prepare(self.scale, self.factor)
 
             cls.__init__ = _init_with_compile  # type: ignore[method-assign]
 
     @unit_jit
     def scale(self, x: Quantity) -> Quantity:
-        """Simple method: uses only self.factor, which compile() can build a dummy for."""
+        """Scale a quantity by the instance factor."""
         return cast("Quantity", x * self.factor)
 
 
@@ -181,12 +180,10 @@ class _AutoCompileConcrete(_AutoCompileBase):
 
 def test_auto_compile_jit_active_before_first_call():
     """JIT pre-warmed by __init_subclass__: no call needed."""
-    with expect_execution(_AutoCompileConcrete.scale):
+    with _uj.trace_execution() as trace:
         sys = _AutoCompileConcrete(factor=2.0 * ureg.s)
-    key = f"{sys.scale.__module__}::{sys.scale.__qualname__}"
-    assert isinstance(_uj._states.get(key), _uj._Plan), (
-        "scale() should be pre-compiled by __init_subclass__"
-    )
+    assert trace.calls == []
+    assert _uj.is_jit_active(sys.scale)
 
 
 def test_auto_compile_result_correct():

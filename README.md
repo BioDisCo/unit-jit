@@ -18,6 +18,20 @@ velocity(10 * ureg.cm, 2 * ureg.s)  # fast and fine: same dimension, different u
 velocity(10 * ureg.m, 2 * ureg.m)   # TypeError: wrong dimension for arg 1
 ```
 
+For an existing Pint or pintrs implementation, wrap the imported Python function or bound method at the call site. Its arguments can be ordinary quantities from the library's own registry. Type annotations and edits to the library are optional.
+
+```python
+from vendor.models import velocity
+from unit_jit import unit_jit
+
+fast_velocity = unit_jit(velocity)
+speed = fast_velocity(distance, elapsed=time)
+```
+
+Run `python examples/example_existing_code.py` for a complete example using an imported function and a stateful bound method. It prints the speed and the distance before and after each call. To run it with pintrs, use `from pintrs import UnitRegistry` in the caller. [Caller](examples/example_existing_code.py) · [Imported module](examples/kinematics.py)
+
+The wrapper uses the original call signature. Calls through the vendor's own module continue to use its original function. Python functions whose source or operations cannot be verified run with the original backend. Native and opaque callables pass through unchanged.
+
 On the first call, `unit-jit` abstract-interprets the function body with the input units and checks whether its operations and callees can safely run on base-unit magnitudes. When this succeeds, it caches a rewritten function and its input/output unit schemas. Subsequent compatible calls convert arguments at the boundary, execute the float computation, and wrap the result. Unsupported computations run as original Pint code.
 
 ## Unit safety and fallback
@@ -104,10 +118,10 @@ The speedup scales with loop length: the longer the loop, the more Pint overhead
 
 ## How it works
 
-1. **Unit inference**: on the first call, all `@unit_jit` functions in the module are rewritten together. The function body is abstract-interpreted with the input units: dimensional errors (e.g. adding meters to seconds) are caught across all branches, and return units are inferred. If source is unavailable, the function falls back to running as plain Pint on every call.
+1. **Unit inference**: on preparation or the first call, inference analyzes the entry point and the callees it reaches using the input units. It records the expression replacements on the analyzed syntax tree. Dimensional errors (e.g. adding meters to seconds) are caught across all branches, and return units are inferred. If source is unavailable, the function falls back to running as plain Pint on every call.
 2. **Object preparation**: `Quantity` attributes on objects (e.g. `self.params.alpha`) are converted in place at boundary entry and recorded in a restoration journal. Attribute access inside the loop is then a plain dict lookup.
 3. **Fast zone**: a thread-local flag marks the outermost `@unit_jit` frame. Inner calls must belong to that entry point's verified compilation plan.
-4. **Return wrapping**: the SI unit of the return value is determined by abstract interpretation and cached. For `NamedTuple` returns, each field's unit is tracked independently and the result is reconstructed as the same `NamedTuple` type with all fields wrapped back as `Quantity` objects. The registry is captured from the first call's arguments, so results always belong to the same registry that produced them.
+4. **Return wrapping**: the SI unit of the return value is determined by abstract interpretation and cached. For `NamedTuple` returns, each field's unit is tracked independently and the result is reconstructed as the same `NamedTuple` type with all fields wrapped back as `Quantity` objects. Inference tracks the registry of quantity arguments and unit literals, including those in callees. Computations that use multiple registries run with the original backend.
 5. **Lazy callee inference**: when a `@unit_jit` function calls a method that is not yet inferred, including plain (non-decorated) methods and abstract methods implemented in subclasses, the inferrer analyses the callee recursively at inference time to resolve its return unit. The result is not written to global state; it is used only to complete the caller's unit chain.
 6. **Dimension guard**: a recursive argument schema is cached for the fast path. Later dimensional changes raise `TypeError`; changes to the concrete method implementation use the original function instead of the cached plan.
 
@@ -309,39 +323,26 @@ model.total_rate(3.0 * ureg.mol / ureg.L)  # returns Quantity in [volume / time]
 
 The same mechanism applies to plain (non-abstract) helper methods: any method called from within a `@unit_jit` function is analysed lazily if its return unit is not yet known.
 
-### Pre-compilation with input_args
+### Optional preparation
 
-By default, unit inference runs on the first call. Pass `input_args` to the decorator to trigger it at decoration time instead, so every subsequent call is immediately fast.
-
-```python
-import numpy as np
-from pint import Quantity, UnitRegistry
-from unit_jit import unit_jit
-
-ureg = UnitRegistry()
-
-@unit_jit(input_args=(ureg.m, ureg.s))
-def velocity(d: Quantity, t: Quantity) -> Quantity:
-    return d / t
-
-velocity(10 * ureg.m, 2 * ureg.s)  # already fast: inference already ran
-```
-
-Bare units like `ureg.m` are treated as `1 * ureg.m`. Full `Quantity` values work too, and so do `Quantity` wrapping NumPy arrays:
+The first real call normally prepares the wrapper. To move unit inference and source rewriting earlier, pass an example call to `prepare`. It returns the callable and leaves the function body for the first real call.
 
 ```python
-@unit_jit(input_args=(np.array([1.0, 2.0, 3.0]) * ureg.m,))
-def path_total(path: Quantity) -> Quantity:
-    return np.sum(path)
+from unit_jit import prepare
 
-path_total(np.array([10.0, 20.0]) * ureg.m)  # already fast
+fast_velocity = prepare(velocity, distance, elapsed=time)
+fast_step = prepare(model.step, dt=time_step)
 ```
 
-Note: `input_args` compiles all `@unit_jit` functions registered in the module up to that point. If the entry point is defined after other `@unit_jit` functions it calls, that ordering is fine: decorate the callees first, then decorate the entry point with `input_args`.
+Pass positional arguments, keyword arguments, and defaults as you would for the original function. The examples determine the units and representations of future calls. Each wrapper has its own specialization. When a function already has `@unit_jit`, calling `prepare` on it prepares the existing wrapper. With `use_numba=True`, Numba specializes machine code on the first real call.
+
+For functions you own, `@unit_jit(input_args=(ureg.m, ureg.s))` is a shorthand for preparation during decoration. In this shorthand a bare unit represents a quantity of magnitude one. Prepare after import if the function refers to names defined later in its module.
+
+**Migration from 0.5.** Replace `compile(instance)` with `prepare(instance.method, *args, **kwargs)` for the entry point you want to accelerate. The `input_args` shorthand now prepares without executing the example call. If you relied on that call's effects, invoke the function explicitly. Call or prepare the wrapper before using `get_rewritten_source`.
 
 ## Debugging
 
-To inspect what code actually runs after rewriting, use `get_rewritten_source`. It triggers compilation if needed and returns the rewritten function source as a string.
+To inspect what code actually runs after rewriting, use `get_rewritten_source`. After a successful preparation or call, it returns the source used by the cached specialization.
 
 ```python
 import numpy as np
@@ -401,7 +402,7 @@ assert is_jit_active(rate)      # True: a fast specialization is cached
 assert not is_jit_disabled(rate)
 ```
 
-Both predicates read runtime state only and never trigger compilation. A function acquires this state on its first call (or at decoration time when `input_args` is given), so both return `False` for a `@unit_jit` function that has not yet been called. If inference fails, `is_jit_active` returns `False` and `is_jit_disabled` returns `True`. An active cached plan can still use per-call fallback when an object implementation or referenced dependency changes.
+Both predicates read runtime state only and never trigger compilation. A wrapper acquires this state on its first call or during explicit preparation, so both return `False` for a `@unit_jit` function that has not yet been called. If inference fails, `is_jit_active` returns `False` and `is_jit_disabled` returns `True`. An active cached plan can still use per-call fallback when an object implementation or referenced dependency changes.
 
 ### Observe an actual call
 

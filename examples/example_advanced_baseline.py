@@ -1,7 +1,4 @@
-"""Baseline: identical mRNA model using plain Pint (no @unit_fast).
-
-Same structure and parameters as example_advanced.py — used to measure
-the overhead that @unit_fast removes.
+"""Plain Pint timing baseline for the mRNA model in example_advanced.py.
 """
 
 import time
@@ -44,7 +41,7 @@ class Model:
         return _ou_noise(rng, self.params.sigma, self.params.dt)
 
     def simulate(self, n_steps: int, seed: int = 0) -> np.ndarray:
-        """Euler-Maruyama trajectory. Returns mRNA concentrations [mol/L]."""
+        """Euler-Maruyama trajectory. Returns base-unit concentration magnitudes [mol/m³]."""
         rng = np.random.default_rng(seed)
         mrna: Quantity = self.params.alpha / self.params.delta
         trajectory = np.empty(n_steps)

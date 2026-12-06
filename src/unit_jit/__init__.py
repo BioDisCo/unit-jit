@@ -1,9 +1,8 @@
 """JIT unit-stripping decorator for Pint-annotated Python.
 
-All @unit_jit functions in the same module are rewritten together on the
-first call to any of them. Pint Quantities are converted to SI floats at
-the outermost boundary; inner @unit_jit calls within the fast zone skip
-conversion entirely.
+Pint and pintrs quantities are converted to SI magnitudes at the outermost
+boundary. Each entry point compiles the expressions and callees verified during
+inference for its call arguments.
 
 On the first call, unit inference runs abstract interpretation over the
 function's CST, propagating Pint units symbolically through all branches.
@@ -28,19 +27,17 @@ loop go to the original object and are visible after the call.
 
 import inspect
 import logging
-import textwrap
 import threading
-from collections import defaultdict
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, overload
+from weakref import WeakKeyDictionary
 
-import libcst as cst
 import numpy as np
 from pint import UnitRegistry
 
-from unit_jit._admission import CallableBinding
+from unit_jit._admission import CallableBinding, JitFunction, jit_wrappers
 from unit_jit._dispatch import DispatchBinding
 from unit_jit._execution import (
     ExecutionCall as ExecutionCall,
@@ -60,28 +57,21 @@ from unit_jit._execution import (
 from unit_jit._inferrer import (  # noqa: E402
     _QUANTITY_DISPATCH,
     _QUANTITY_TYPES,
-    _REGISTRY_TYPES,
     _SENTINEL,
     _UNIT_TYPES,
     _UNKNOWN,  # noqa: F401 (re-exported for tests)
     SequenceValue,
     _Binding,
     _InferenceContext,
-    _strip_decorators,
     _Unsupported,
     infer_return_units,
 )
 from unit_jit._schema import argument_schema, check_schema
-from unit_jit._scope import LexicalBindings, conversion_scale
 from unit_jit._values import PLAIN, AbstractValue, QuantityValue
 
 _log = logging.getLogger(__name__)
 
 _fast_zone = threading.local()
-_registry: dict[str, list[Callable[..., Any]]] = defaultdict(list)
-_compiled: dict[str, dict[Callable[..., Any], Callable[..., Any]]] = {}
-_rewritten_src: dict[str, str] = {}  # qualname -> rewritten source
-_use_numba: set[Callable[..., Any]] = set()  # functions for which numba.jit should be applied
 
 # Sentinel used in the saved list to signal a NamedTuple restore (see _strip_inplace).
 _NT_RESTORE: object = object()
@@ -89,101 +79,6 @@ _NT_RESTORE: object = object()
 
 def _in_fast_zone() -> bool:
     return getattr(_fast_zone, "active", False)
-
-
-def _ureg_si_magnitude(ureg_instance: UnitRegistry, unit_name: str) -> float | None:
-    """Return the SI base-unit magnitude of ureg_instance.<unit_name>, or None on failure.
-
-    Pint raises a broad range of exception types (UndefinedUnitError, DimensionalityError,
-    AttributeError, …) for unknown or ill-formed unit names, so the bare except is intentional.
-    """
-    try:
-        return float((1 * getattr(ureg_instance, unit_name)).to_base_units().magnitude)
-    except Exception:  # noqa: BLE001
-        return None
-
-
-# CST transformer
-
-
-class _QuantityStripper(cst.CSTTransformer):
-    """Strip unit-aware Quantity syntax into float operations for the fast zone."""
-
-    def __init__(
-        self,
-        ureg_vars: dict[str, UnitRegistry],
-        *,
-        strip_cast: bool = True,
-        nonlocals: tuple[str, ...] = (),
-    ) -> None:
-        super().__init__()
-        self._ureg_vars = ureg_vars
-        self._strip_cast = strip_cast
-        self._bindings = None
-        self._nonlocals = nonlocals
-
-    def visit_Module(self, node: cst.Module) -> None:
-        self._bindings = LexicalBindings(node, self._nonlocals)
-
-    def leave_Attribute(
-        self, original_node: cst.Attribute, updated_node: cst.Attribute
-    ) -> cst.BaseExpression:
-        if updated_node.attr.value == "magnitude":
-            # x.to(ureg.UNIT).magnitude -> x / SI_scale(UNIT)
-            if (
-                isinstance(updated_node.value, cst.Call)
-                and isinstance(updated_node.value.func, cst.Attribute)
-                and updated_node.value.func.attr.value == "to"
-                and len(updated_node.value.args) == 1
-            ):
-                scale = conversion_scale(
-                    original_node.value.args[0].value, self._ureg_vars, self._bindings
-                )
-                if scale is not None:
-                    return cst.BinaryOperation(
-                        left=updated_node.value.func.value,
-                        operator=cst.Divide(),
-                        right=cst.Float(repr(scale)),
-                        lpar=[cst.LeftParen()],
-                        rpar=[cst.RightParen()],
-                    )
-            return updated_node.value
-        # ureg.UNIT -> SI float (e.g. ureg.s -> 1.0, ureg.cm -> 0.01)
-        if (
-            isinstance(updated_node.value, cst.Name)
-            and self._bindings is not None
-            and self._bindings.external(original_node.value)
-        ):
-            ureg_instance = self._ureg_vars.get(updated_node.value.value)
-            if ureg_instance is not None:
-                si_val = _ureg_si_magnitude(ureg_instance, updated_node.attr.value)
-                if si_val is not None:
-                    return cst.Float(repr(si_val))
-        return updated_node
-
-    def leave_Call(self, original_node: cst.Call, updated_node: cst.Call) -> cst.BaseExpression:
-        # x.to_base_units() -> x
-        if (
-            isinstance(updated_node.func, cst.Attribute)
-            and updated_node.func.attr.value == "to_base_units"
-            and not updated_node.args
-        ):
-            return updated_node.func.value
-
-        # cast("Quantity", x) -> x
-        if (
-            self._strip_cast
-            and self._bindings is not None
-            and self._bindings.external(original_node.func)
-            and isinstance(updated_node.func, cst.Name)
-            and updated_node.func.value == "cast"
-            and len(updated_node.args) == 2
-            and isinstance(updated_node.args[0].value, cst.SimpleString)
-            and "Quantity" in updated_node.args[0].value.value
-        ):
-            return updated_node.args[1].value
-
-        return updated_node
 
 
 # Boundary helpers
@@ -292,74 +187,27 @@ def _wrap(result: Any, unit_info: AbstractValue, wrap_ureg: UnitRegistry | None)
 # Compilation
 
 
-def _compile_module(module_name: str) -> None:
-    """Rewrite all @unit_jit functions from a module at once."""
-    funcs = _registry[module_name]
-    module_globals = funcs[0].__globals__
-    ureg_vars = {k: v for k, v in module_globals.items() if isinstance(v, _REGISTRY_TYPES)}
-    fast: dict[Callable[..., Any], Callable[..., Any]] = {}
-
-    for func in funcs:
+def _compile_function(wrapper, context):
+    info = jit_wrappers[wrapper]
+    func = info.original
+    source = context.sources[func].render()
+    namespace = {}
+    exec(source, func.__globals__, namespace)
+    fast = namespace[func.__code__.co_name]
+    if info.use_numba:
         try:
-            src = inspect.getsource(func)
-            src = textwrap.dedent(src)
-            src = _strip_decorators(src)
-            tree = cst.parse_module(src)
-            # Boundary binding supplies every default. Re-evaluating defaults or
-            # annotations here could execute arbitrary user code a second time.
-            definition = tree.body[0]
-            if not isinstance(definition, cst.FunctionDef):
-                raise SyntaxError("expected a function definition")
-
-            def parameter(param: cst.Param) -> cst.Param:
-                return param.with_changes(
-                    default=None, equal=cst.MaybeSentinel.DEFAULT, annotation=None
-                )
-
-            params = definition.params
-            definition = definition.with_changes(
-                returns=None,
-                params=params.with_changes(
-                    params=[parameter(p) for p in params.params],
-                    posonly_params=[parameter(p) for p in params.posonly_params],
-                    kwonly_params=[parameter(p) for p in params.kwonly_params],
-                    star_arg=parameter(params.star_arg)
-                    if isinstance(params.star_arg, cst.Param)
-                    else params.star_arg,
-                    star_kwarg=parameter(params.star_kwarg) if params.star_kwarg else None,
-                ),
-            )
-            tree = tree.with_changes(body=[definition])
-            stripper = _QuantityStripper(ureg_vars, nonlocals=func.__code__.co_freevars)
-            new_src = tree.visit(stripper).code
-            namespace: dict[str, Any] = {}
-            exec(new_src, module_globals, namespace)
-            rewritten = namespace[func.__name__]
-            if func in _use_numba:
-                try:
-                    import numba as _numba  # lazy: only when use_numba=True
-                except ImportError:
-                    _log.warning(
-                        "numba not installed; '%s' will run without Numba JIT", func.__name__
-                    )
-                else:
-                    rewritten = _numba.jit(nopython=True, boundscheck=True)(rewritten)
-                    _log.debug("applied numba.jit to '%s'", func.__name__)
-            fast[func] = rewritten
-            _rewritten_src[func.__qualname__] = new_src
-            if new_src != src:
-                _log.debug("rewrote '%s'", func.__name__)
-        except (OSError, cst.ParserSyntaxError, SyntaxError, NameError) as exc:
-            _log.debug("could not rewrite '%s': %s", func.__name__, exc)
-            fast[func] = func
-
-    _compiled[module_name] = fast
+            import numba
+        except ImportError:
+            _log.warning("numba not installed; '%s' will run without Numba JIT", func.__name__)
+        else:
+            fast = numba.jit(nopython=True, boundscheck=True)(fast)
+    return fast, source
 
 
 @dataclass(frozen=True)
 class _Plan:
-    original: Callable[..., Any]
     fast: Callable[..., Any]
+    source: str
     units: AbstractValue
     registry: Any
     callees: dict[Callable[..., Any], Callable[..., Any]]
@@ -377,8 +225,17 @@ class _Fallback:
     reason: str
 
 
-_states: dict[str, _Plan | _Fallback] = {}
+_states: WeakKeyDictionary[Callable[..., Any], _Plan | _Fallback] = WeakKeyDictionary()
 _compilation_lock = threading.RLock()
+
+
+def _state_key(func):
+    return func.__func__ if inspect.ismethod(func) else func
+
+
+def _cached_state(func):
+    key = _state_key(func)
+    return _states.get(key) if inspect.isfunction(key) else None
 
 
 def _make_plan(
@@ -403,44 +260,23 @@ def _make_plan(
             )
         except ValueError as exc:
             raise _Unsupported(str(exc)) from exc
-    callees: dict[Callable[..., Any], Callable[..., Any]] = {}
-    for dependency in [func, *context.callees]:
-        module = dependency.__module__
-        registered = dependency in _registry.get(module, ())
-        if registered:
-            if is_jit_disabled(dependency):
-                raise _Unsupported(f"callee {dependency.__qualname__} is disabled")
-            if module not in _compiled:
-                _compile_module(module)
-            fast = _compiled[module].get(dependency, dependency)
-            if fast is dependency:
-                raise _Unsupported(f"source for {dependency.__qualname__} cannot be rewritten")
-            callees[dependency] = fast
-        if dependency in context.plain_callees or not registered:
-            # Plain helpers run unchanged on the prepared original object. Allow
-            # them only when their verified body needs no unit-specific rewrite.
-            source = textwrap.dedent(_strip_decorators(inspect.getsource(dependency)))
-            tree = cst.parse_module(source)
-            registries = {
-                k: v for k, v in dependency.__globals__.items() if isinstance(v, _REGISTRY_TYPES)
-            }
-            if (
-                tree.visit(
-                    _QuantityStripper(
-                        registries, strip_cast=False, nonlocals=dependency.__code__.co_freevars
-                    )
-                ).code
-                != tree.code
-            ):
-                raise _Unsupported(f"plain callee {dependency.__qualname__} requires rewriting")
-    return _Plan(func, callees[func], units, registry, callees, tuple(context.bindings), schema)
+    callees = {}
+    try:
+        for callee in context.callees:
+            if is_jit_disabled(callee):
+                raise _Unsupported(f"callee {callee.__qualname__} is disabled")
+            callees[callee], _ = _compile_function(callee, context)
+        fast, source = _compile_function(func, context)
+    except (ValueError, SyntaxError, NameError, KeyError) as exc:
+        raise _Unsupported(f"cannot generate verified source for {func.__qualname__}") from exc
+    return _Plan(fast, source, units, registry, callees, tuple(context.bindings), schema)
 
 
-def _get_plan(func: Callable[..., Any], bound: inspect.BoundArguments) -> _Plan | None:
+def _get_plan(wrapper: Callable[..., Any], bound: inspect.BoundArguments) -> _Plan | None:
     """Guard and publish one specialization atomically; never execute user code here."""
-    key = _state_key(func)
+    func = jit_wrappers[wrapper].original
     with _compilation_lock:
-        cached = _states.get(key)
+        cached = _states.get(wrapper)
         if isinstance(cached, _Fallback):
             return None
         try:
@@ -448,7 +284,7 @@ def _get_plan(func: Callable[..., Any], bound: inspect.BoundArguments) -> _Plan 
                 return None
             schema = argument_schema(bound.arguments)
             if cached is not None:
-                if cached.original is not func or not check_schema(cached.schema, schema):
+                if not check_schema(cached.schema, schema):
                     return None
                 return cached
             context = _InferenceContext()
@@ -460,129 +296,48 @@ def _get_plan(func: Callable[..., Any], bound: inspect.BoundArguments) -> _Plan 
             )
             if units is _SENTINEL:
                 raise _Unsupported("unit inference did not establish a safe computation")
-            plan = _make_plan(func, units, registry, context, schema)
+            plan = _make_plan(wrapper, units, registry, context, schema)
         except _Unsupported as exc:
             if cached is not None:
                 return None
-            _states[key] = _Fallback(str(exc))
+            _states[wrapper] = _Fallback(str(exc))
             _log.warning(
                 "'%s': unit inference failed; running as plain Pint (%s)", func.__qualname__, exc
             )
             return None
-        _states[key] = plan
+        _states[wrapper] = plan
         return plan
 
 
-def compile(instance: Any) -> None:  # noqa: A001 (intentional shadow of built-in)
-    """Pre-warm unit inference for all @unit_jit methods on *instance*.
+def prepare[**P, R](func: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> Callable[P, R]:
+    """Return a JIT callable prepared for an example call without executing its body.
 
-    Iterates every @unit_jit-wrapped method defined on ``type(instance)`` and
-    triggers the first-call inference path.  Dummy argument values are derived
-    from the method's parameter type annotations:
-
-    * ``np.random.Generator`` parameters → ``np.random.default_rng(0)``
-    * ``Quantity`` parameters → ``1 * <matching attr unit>`` from the instance
-    * ``Sequence[Quantity]`` / list-of-Quantity parameters → ``self.init_state``
-      equivalent, built from Quantity attrs on the instance
-    * Everything else → skipped (inference may fall back to lazy on first real call)
-
-    Call this once after constructing an instance if you need inner method
-    calls (e.g. ``self.reaction_rates(...)`` called from within a JIT-fast
-    function) to be compiled before the first real call.
+    Accepts an ordinary or decorated Python function or bound method. Supply the
+    same positional and keyword arguments as for a real call. Unsupported Python
+    computations return a wrapper that dispatches to the original implementation.
     """
-    # Collect all Quantity attrs (and one level of nesting) on the instance.
-    qty_pool: list[Any] = []
-    for val in vars(instance).values():
-        if isinstance(val, _QUANTITY_TYPES):
-            qty_pool.append(1 * val.units)
-        elif hasattr(val, "__dict__"):
-            for inner_val in vars(val).values():
-                if isinstance(inner_val, _QUANTITY_TYPES):
-                    qty_pool.append(1 * inner_val.units)
-
-    qty_list = list(qty_pool)  # dummy Sequence[Quantity] arg
-
-    def _dummy_for_param(param: inspect.Parameter) -> Any:
-        """Build a dummy value for one function parameter based on its annotation."""
-        ann = param.annotation
-        if ann is inspect.Parameter.empty:
-            return None  # can't guess; skip
-        # np.random.Generator
-        if ann is np.random.Generator or ann == "np.random.Generator":
-            return np.random.default_rng(0)
-        # Bare Quantity — match by parameter name first to pick the right unit.
-        # Also accept string annotations produced by `from __future__ import annotations`.
-        ann_str = str(ann)
-        _is_bare_quantity = (
-            ann in _QUANTITY_TYPES
-            or (isinstance(ann, type) and issubclass(ann, tuple(_QUANTITY_TYPES)))
-            or (
-                isinstance(ann, str)
-                and "Quantity" in ann_str
-                and not any(c in ann_str for c in ("Sequence", "list", "List", "["))
-            )
-        )
-        if _is_bare_quantity:
-            pname = param.name.lower().lstrip("_")
-            if pname in ("t", "time", "dt") and hasattr(instance, "time_horizon"):
-                return 1 * instance.time_horizon.units  # type: ignore[operator]
-            return qty_pool[0] if qty_pool else None
-        # list / Sequence of Quantity — use init_state if available (correct species units),
-        # otherwise fall back to the generic qty_list (may have wrong units for some methods).
-        if "Quantity" in ann_str and (
-            "Sequence" in ann_str or "list" in ann_str or "List" in ann_str
-        ):
-            init = getattr(instance, "init_state", None)
-            return list(init) if init is not None else qty_list
-        return None
-
-    for name in dir(type(instance)):
-        if name.startswith("__"):
-            continue
-        method = getattr(type(instance), name, None)
-        if method is None or not getattr(method, "__unit_jit_wrapped__", False):
-            continue
-        qualname = method.__qualname__
-        key = f"{method.__module__}::{qualname}"
-        if key in _states:
-            continue  # already compiled
-        inner_func = getattr(method, "__wrapped__", None)
-        if inner_func is None:
-            continue
-        # Build dummy args from the function's type annotations, skipping 'self'.
-        try:
-            sig = inspect.signature(inner_func)
-        except (ValueError, TypeError):
-            continue
-        params = list(sig.parameters.values())[1:]  # drop 'self'
-        dummy_args = [_dummy_for_param(p) for p in params]
-        if any(a is None for a in dummy_args):
-            continue  # can't build complete dummy args; skip
-        bound = getattr(instance, name)
-        try:
-            bound(*dummy_args)
-        except Exception:
-            pass  # inference errors are non-fatal
+    if isinstance(func, type):
+        raise TypeError("prepare expects a function or bound method")
+    wrapped = unit_jit(func)
+    wrapper = _state_key(wrapped)
+    if not inspect.isfunction(wrapper):
+        return wrapped
+    original = jit_wrappers[wrapper].original
+    positional = (wrapped.__self__, *args) if inspect.ismethod(wrapped) else args
+    bound = inspect.signature(original, follow_wrapped=False).bind(*positional, **kwargs)
+    bound.apply_defaults()
+    _get_plan(wrapper, bound)
+    return wrapped
 
 
 def get_rewritten_source(func: Callable[..., Any]) -> str:
-    """Return the rewritten (unit-stripped) source of a @unit_jit function.
-
-    Triggers compilation of the module if it has not happened yet.
-    Useful for debugging: inspect what code actually runs in the fast zone.
-    """
-    module_name = func.__module__
-    if module_name not in _compiled:
-        _compile_module(module_name)
-    src = _rewritten_src.get(func.__qualname__)
-    if src is None:
-        raise ValueError(f"no rewritten source found for '{func.__qualname__}'")
-    return src
-
-
-def _state_key(func: Callable[..., Any]) -> str:
-    """Module-qualified key under which runtime JIT state is tracked for func."""
-    return f"{func.__module__}::{func.__qualname__}"
+    """Return the verified source for a prepared or previously called entry point."""
+    state = _cached_state(func)
+    if isinstance(state, _Plan):
+        return state.source
+    if isinstance(state, _Fallback):
+        raise ValueError(f"{func.__qualname__} uses fallback: {state.reason}")
+    raise ValueError("call prepare(function, *args, **kwargs) or call the function first")
 
 
 def is_jit_active(func: Callable[..., Any]) -> bool:
@@ -592,17 +347,16 @@ def is_jit_active(func: Callable[..., Any]) -> bool:
     schema or dependency can cause per-call fallback. Use trace_execution() to
     observe actual execution, stripped arguments and raw results.
     """
-    key = _state_key(func)
-    return isinstance(_states.get(key), _Plan)
+    return isinstance(_cached_state(func), _Plan)
 
 
 def is_jit_disabled(func: Callable[..., Any]) -> bool:
     """Return True if JIT was disabled for func because unit inference failed.
 
-    Such a function runs as plain Pint on every call (no speedup). Returns False for a
-    @unit_jit function that has never been called.
+    Such a function runs on the original backend. A fresh wrapper returns False
+    until preparation or the first call establishes its state.
     """
-    return isinstance(_states.get(_state_key(func)), _Fallback)
+    return isinstance(_cached_state(func), _Fallback)
 
 
 # Decorator
@@ -658,15 +412,23 @@ def unit_jit(
             functions whose rewritten body is pure float/NumPy with no calls
             to other @unit_jit-decorated functions.
         input_args: optional tuple of example arguments used to trigger unit
-            inference immediately at decoration time. Equivalent to calling the
-            function once with these arguments right after decoration. Note: only
-            functions registered before this decorator runs are compiled together;
-            use the module-level compile() if that ordering matters.
+            inference at decoration time without running the function body.
+            Bare units in this shorthand stand for quantities of magnitude one.
     """
     if func is None:
         return lambda f: unit_jit(f, use_numba=use_numba, input_args=input_args)
 
-    if getattr(func, "__unit_jit_wrapped__", False):
+    if input_args is not None and not isinstance(func, type):
+        wrapped = unit_jit(func, use_numba=use_numba)
+        examples = (1 * a if isinstance(a, _UNIT_TYPES) else a for a in input_args)
+        return prepare(wrapped, *examples)
+
+    if inspect.ismethod(func):
+        if func.__func__ in jit_wrappers:
+            return func
+        return unit_jit(func.__func__, use_numba=use_numba).__get__(func.__self__)
+
+    if inspect.isfunction(func) and func in jit_wrappers:
         return func  # idempotent: already wrapped, skip
 
     if isinstance(func, type):
@@ -675,34 +437,30 @@ def unit_jit(
                 setattr(func, name, unit_jit(method, use_numba=use_numba))
         return func
 
-    if use_numba:
-        _use_numba.add(func)
-    else:
-        _use_numba.discard(func)
+    if not inspect.isfunction(func):
+        if callable(func):
+            return func  # Native and opaque callables retain their own execution path.
+        raise TypeError("unit_jit expects a callable")
 
-    module_name = func.__module__
-    _registry[module_name].append(func)
-    _compiled.pop(module_name, None)  # Late decorators must be included on the next compile.
-
-    signature = inspect.signature(func)
-    key = f"{module_name}::{func.__qualname__}"
-    # A new definition with the same qualified name must not inherit old inference.
-    _states.pop(key, None)
-
+    signature = inspect.signature(func, follow_wrapped=False)
     initial_callable = CallableBinding.capture(func)
 
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        current_signature = signature if initial_callable.unchanged() else inspect.signature(func)
+        current_signature = (
+            signature
+            if initial_callable.unchanged()
+            else inspect.signature(func, follow_wrapped=False)
+        )
         bound = current_signature.bind(*args, **kwargs)
         bound.apply_defaults()
         if _in_fast_zone():
-            fast_func = _fast_zone.callees.get(func)
+            fast_func = _fast_zone.callees.get(wrapper)
             if fast_func is None:
                 raise RuntimeError(f"unverified inner JIT call: {func.__qualname__}")
             with _prepared(bound):
                 return _invoke(func, fast_func, bound, "fast")
 
-        plan = _get_plan(func, bound)
+        plan = _get_plan(wrapper, bound)
         if plan is None:
             return _invoke(func, func, bound, "fallback")
         with _prepared(bound):
@@ -724,6 +482,5 @@ def unit_jit(
     w: Any = wrapper
     w.__unit_jit_wrapped__ = True
     w.__wrapped__ = func  # standard unwrap convention
-    if input_args is not None:
-        wrapper(*(1 * a if isinstance(a, _UNIT_TYPES) else a for a in input_args))
+    jit_wrappers[wrapper] = JitFunction(func, use_numba)
     return wrapper  # type: ignore[return-value]

@@ -2,10 +2,30 @@
 
 import functools
 import inspect
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
+from weakref import WeakKeyDictionary
 
 import numpy as np
+
+
+# functools.wraps copies a function's attributes, including __wrapped__.
+# Only wrappers created by this decorator can dispatch to our verified fast body.
+@dataclass(frozen=True)
+class JitFunction:
+    original: Callable
+    use_numba: bool
+
+
+jit_wrappers: WeakKeyDictionary[Callable, JitFunction] = WeakKeyDictionary()
+
+
+def original_function(function):
+    if inspect.isfunction(function) and function in jit_wrappers:
+        return jit_wrappers[function].original
+    return function
+
 
 _NATIVE_NUMBERS = frozenset((bool, int, float, complex)) | frozenset(
     cls for cls in np.sctypeDict.values() if issubclass(cls, (np.number, np.bool_))
