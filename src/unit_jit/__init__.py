@@ -67,6 +67,7 @@ from unit_jit._inferrer import (  # noqa: E402
     infer_return_units,
 )
 from unit_jit._schema import argument_schema, check_schema
+from unit_jit._scope import ConversionTarget, UnitConversion
 from unit_jit._values import PLAIN, AbstractValue, QuantityValue
 
 _log = logging.getLogger(__name__)
@@ -194,7 +195,8 @@ def _compile_function(wrapper, context):
     namespace = {}
     exec(source, func.__globals__, namespace)
     fast = namespace[func.__code__.co_name]
-    if info.use_numba:
+    # A direct read returns the backend scalar verbatim, including arbitrary-size integers.
+    if info.use_numba and context.sources[func].input_conversion is None:
         try:
             import numba
         except ImportError:
@@ -204,17 +206,25 @@ def _compile_function(wrapper, context):
     return fast, source
 
 
+def _base_system(registry):
+    return registry.default_system if isinstance(registry, UnitRegistry) else None
+
+
 @dataclass(frozen=True)
 class _Plan:
     fast: Callable[..., Any]
     source: str
     units: AbstractValue
     registry: Any
+    base_system: str | None
+    input_conversion: tuple[str, ConversionTarget] | None
     callees: dict[Callable[..., Any], Callable[..., Any]]
-    bindings: tuple[_Binding | DispatchBinding | CallableBinding, ...]
+    bindings: tuple[_Binding | DispatchBinding | CallableBinding | UnitConversion, ...]
     schema: dict[str, Any]
 
     def valid(self) -> bool:
+        if _base_system(self.registry) != self.base_system:
+            return False
         return all(binding.unchanged() for binding in self.bindings) and all(
             not is_jit_disabled(callee) for callee in self.callees
         )
@@ -255,9 +265,8 @@ def _make_plan(
     check_return(units)
     if context.quantity_sources:
         try:
-            context.bindings.extend(
-                _QUANTITY_DISPATCH.guard(None, context.quantity_sources.values())
-            )
+            # Check method identities before live unit conversions can invoke them.
+            context.bindings[:0] = _QUANTITY_DISPATCH.guard(None, context.quantity_sources.values())
         except ValueError as exc:
             raise _Unsupported(str(exc)) from exc
     callees = {}
@@ -269,7 +278,17 @@ def _make_plan(
         fast, source = _compile_function(func, context)
     except (ValueError, SyntaxError, NameError, KeyError) as exc:
         raise _Unsupported(f"cannot generate verified source for {func.__qualname__}") from exc
-    return _Plan(fast, source, units, registry, callees, tuple(context.bindings), schema)
+    return _Plan(
+        fast,
+        source,
+        units,
+        registry,
+        _base_system(registry),
+        context.sources[jit_wrappers[func].original].input_conversion,
+        callees,
+        tuple(context.bindings),
+        schema,
+    )
 
 
 def _get_plan(wrapper: Callable[..., Any], bound: inspect.BoundArguments) -> _Plan | None:
@@ -463,6 +482,11 @@ def unit_jit(
         plan = _get_plan(wrapper, bound)
         if plan is None:
             return _invoke(func, func, bound, "fallback")
+        if plan.input_conversion is not None:
+            name, target = plan.input_conversion
+            bound.arguments[name] = bound.arguments[name].to(target.evaluate()).magnitude
+            # This body returns the receiver. Other arguments are never read.
+            return _invoke(func, plan.fast, bound, "fast")
         with _prepared(bound):
             try:
                 _fast_zone.callees = plan.callees

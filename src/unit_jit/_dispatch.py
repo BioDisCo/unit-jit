@@ -15,6 +15,8 @@ DISPATCH_HOOKS = (
     "__array_ufunc__",
     "_numpy_method_wrap",
     "to_base_units",
+    "to",
+    "magnitude",
 )
 # Every operation on a stripped quantity relies on these protocols retaining
 # backend semantics. Guard the whole protocol at plan admission, independently

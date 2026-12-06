@@ -25,7 +25,8 @@ class ExecutionCall:
     """One body invocation, appended at entry and completed on return or raise.
 
     Fast arguments/results are captured after stripping and before restoration or
-    output wrapping. Fallback arguments/results retain quantity snapshots.
+    output wrapping. A direct scalar read prepares only its receiver. Unused
+    arguments and fallback arguments/results retain their original representations as snapshots.
     Objects are represented by dictionaries of their instance attributes.
     """
 

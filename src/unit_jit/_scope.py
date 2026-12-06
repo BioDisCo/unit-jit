@@ -1,5 +1,10 @@
 """Lexical binding information shared by inference and source rewriting."""
 
+import operator
+from dataclasses import dataclass
+from math import isfinite
+from typing import Any
+
 import libcst as cst
 from libcst.metadata import MetadataWrapper, ScopeProvider
 from libcst.metadata.scope_provider import BuiltinScope, GlobalScope
@@ -27,35 +32,90 @@ class LexicalBindings:
         )
 
 
-def conversion_scale(node, registries, bindings):
-    """Resolve a literal conversion target using lexical bindings and unit algebra.
+@dataclass(frozen=True)
+class UnitConversion:
+    """The multiplicative conversion used to emit a numeric constant."""
 
-    A Quantity supplied to Pint.to specifies its units, not its magnitude.
-    Unknown/dynamic targets have no compile-time scale proof.
-    """
-    import operator
+    unit: Any
+    base_unit: Any
+    scale: Any
+    # For registry attributes resolve the name again, including aliases.
+    attribute: tuple[Any, str] | None = None
 
-    operations = {cst.Multiply: operator.mul, cst.Divide: operator.truediv, cst.Power: operator.pow}
+    @classmethod
+    def capture(cls, quantity, attribute=None):
+        if not getattr(quantity, "_is_multiplicative", True):
+            raise ValueError("conversion requires a multiplicative unit")
+        base = quantity.to_base_units()
+        scale = float(base.magnitude)
+        if not isfinite(scale) or scale <= 0:
+            raise ValueError("conversion requires a finite positive scale")
+        return cls(quantity.units, base.units, base.magnitude, attribute)
 
-    def evaluate(expr):
-        if isinstance(expr, (cst.Integer, cst.Float)):
-            return expr.evaluated_value
-        if isinstance(expr, cst.UnaryOperation):
-            signs = {cst.Plus: operator.pos, cst.Minus: operator.neg}
-            return signs[type(expr.operator)](evaluate(expr.expression))
-        if isinstance(expr, cst.BinaryOperation):
-            return operations[type(expr.operator)](evaluate(expr.left), evaluate(expr.right))
-        if (
-            isinstance(expr, cst.Attribute)
-            and isinstance(expr.value, cst.Name)
-            and bindings.external(expr.value)
-        ):
-            return getattr(registries[expr.value.value], expr.attr.value)
-        raise ValueError("conversion target is not a literal unit expression")
+    def unchanged(self) -> bool:
+        try:
+            unit = getattr(*self.attribute) if self.attribute is not None else self.unit
+            current = self.capture(1 * unit)
+            return (
+                current.unit == self.unit
+                and current.base_unit == self.base_unit
+                and current.scale == self.scale
+            )
+        except Exception:
+            # Failed resolution leaves the call, including its exceptions, to the backend.
+            return False
+
+
+_BINARY_UNIT_OPS = {
+    cst.Multiply: operator.mul,
+    cst.Divide: operator.truediv,
+    cst.Power: operator.pow,
+}
+_UNARY_UNIT_OPS = {cst.Plus: operator.pos, cst.Minus: operator.neg}
+
+
+def _evaluate_destination(expr, registry_for):
+    if isinstance(expr, (cst.Integer, cst.Float)):
+        return expr.evaluated_value
+    if isinstance(expr, cst.UnaryOperation):
+        return _UNARY_UNIT_OPS[type(expr.operator)](
+            _evaluate_destination(expr.expression, registry_for)
+        )
+    if isinstance(expr, cst.BinaryOperation):
+        left = _evaluate_destination(expr.left, registry_for)
+        right = _evaluate_destination(expr.right, registry_for)
+        return _BINARY_UNIT_OPS[type(expr.operator)](left, right)
+    if isinstance(expr, cst.Attribute) and isinstance(expr.value, cst.Name):
+        return getattr(registry_for(expr.value), expr.attr.value)
+    raise ValueError("conversion target is not a literal unit expression")
+
+
+@dataclass(frozen=True)
+class ConversionTarget:
+    """Executable destination expression and its lexically resolved registry bindings."""
+
+    expression: cst.BaseExpression
+    registries: dict[str, Any]
+
+    def evaluate(self):
+        return _evaluate_destination(self.expression, lambda name: self.registries[name.value])
+
+
+def resolve_conversion(node, registries, bindings):
+    """Check a multiplicative target, retaining the expression for a direct backend read."""
+    captured = {}
+
+    def registry_for(name):
+        if not bindings.external(name):
+            raise ValueError("conversion target uses a local binding")
+        captured[name.value] = registries[name.value]
+        return captured[name.value]
 
     try:
-        target = evaluate(node)
+        target = _evaluate_destination(node, registry_for)
+        # Pint uses only the units of a quantity passed to .to(). A direct read
+        # must still pass the original expression's full result to the backend.
         unit = getattr(target, "units", target)
-        return float((1 * unit).to_base_units().magnitude)
+        return UnitConversion.capture(1 * unit), ConversionTarget(node, captured)
     except (AttributeError, KeyError, TypeError, ValueError, ZeroDivisionError):
         return None

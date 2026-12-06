@@ -42,7 +42,17 @@ When units depend on runtime values or unsupported control flow, `unit-jit` uses
 
 Bare `x.magnitude` also uses fallback: for `2 * ureg.cm`, its value is `2`, not `0.02`. Use `x.to_base_units().magnitude` when you want SI magnitudes and acceleration. Supported multiplicative `x.to(unit).magnitude` conversions remain accelerated after compatibility checking. Offset/logarithmic quantities and unverified numeric signatures use Pint.
 
-Fallback is decided before fast execution starts; a failed fast call is never retried. Mutable object fields are restored even when argument preparation or execution raises. In-place stripping still requires exclusive access to those objects during the call; it does not isolate them from concurrent readers or writers. Registry definitions must remain stable after compilation.
+For a scalar entry point whose only executable statement is `return x.to(unit).magnitude`,
+the wrapper calls the quantity backend's conversion on the original argument. The
+generated body then returns the magnitude in the requested unit. This preserves
+both `7.0 cm` and `7.000000000000001 cm` on a read in centimetres, even though
+converting them to binary64 metres produces the same value. Compound receivers and
+calls inside an already stripped computation still use canonical arithmetic and can
+round differently from the backend.
+An optional Lean checker compares the original direct read with the prepared conversion
+and verifies that each registry reference is guarded. [Checking a prepared getter](lean/README.md#checking-the-complete-direct-read-plan)
+
+Fallback is decided before fast execution starts; a failed fast call is never retried. Mutable object fields are restored even when argument preparation or execution raises. In-place stripping still requires exclusive access to those objects during the call; it does not isolate them from concurrent readers or writers. Before reusing a plan, the wrapper checks the base unit and scale of each conversion embedded in the code, including conversions in callees. If a Pint context changes one of them, or the registry switches its default unit system, that call uses the original function. The cached plan can run again when its assumptions hold. Keep the registry stable during each individual call.
 
 Inference and rewriting share lexical scope information: parameters, assignments and comprehension targets take precedence over global names. Locally supplied callables use fallback unless their implementation is explicitly inferred. Known library calls bind their complete argument list to a declared contract. Data operands must have compatible unit semantics; shape/control arguments must be plain. Explicit scale-sensitive options (such as `initial`, `prepend`, `append` and `dtype`), output buffers and callbacks use fallback with quantities. Quantity methods additionally check the original backend's signature.
 

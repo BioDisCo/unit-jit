@@ -2,12 +2,35 @@
 
 import libcst as cst
 
+from ._scope import ConversionTarget
+
 
 class FunctionSource(cst.CSTTransformer):
     def __init__(self, tree: cst.Module) -> None:
         self.tree = tree
         self.replacements: dict[cst.BaseExpression, cst.BaseExpression] = {}
         self.requires_rewrite = False
+        self.input_conversion: tuple[str, ConversionTarget] | None = None
+
+    def returns_only(self, expression: cst.BaseExpression) -> bool:
+        """True for a function whose sole executable statement returns this node."""
+        definition = self.tree.body[0]
+        if not isinstance(definition, cst.FunctionDef):
+            return False
+        suite = definition.body
+        if isinstance(suite, cst.SimpleStatementSuite):
+            statements = list(suite.body)
+        else:
+            if not all(isinstance(line, cst.SimpleStatementLine) for line in suite.body):
+                return False
+            statements = [stmt for line in suite.body for stmt in line.body]
+        if definition.get_docstring() is not None:
+            statements = statements[1:]
+        return (
+            len(statements) == 1
+            and isinstance(statements[0], cst.Return)
+            and statements[0].value is expression
+        )
 
     def replace(self, node, expression, *, parenthesize=False, optional=False):
         # Children have already been inferred. Incorporate their edits before

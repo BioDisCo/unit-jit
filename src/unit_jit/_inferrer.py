@@ -32,7 +32,7 @@ from ._admission import (
 from ._calls import FUNCTIONS, METHODS
 from ._dispatch import DispatchBinding, QuantityDispatch
 from ._rewrite import FunctionSource
-from ._scope import LexicalBindings, conversion_scale
+from ._scope import LexicalBindings, UnitConversion, resolve_conversion
 from ._values import (
     _SENTINEL,
     _UNKNOWN,
@@ -110,7 +110,9 @@ class _InferenceContext:
     sources: dict[Callable[..., Any], FunctionSource] = field(default_factory=dict)
     active: set[Callable[..., Any]] = field(default_factory=set)
     callees: set[Callable[..., Any]] = field(default_factory=set)
-    bindings: list[_Binding | DispatchBinding | CallableBinding] = field(default_factory=list)
+    bindings: list[_Binding | DispatchBinding | CallableBinding | UnitConversion] = field(
+        default_factory=list
+    )
     array_inputs: bool = False
     units: dict[tuple[Any, ...], Any] = field(default_factory=dict)
     registry: Any = None
@@ -663,19 +665,35 @@ class _UnitInferrer:
                     self._reference(node.value.func)
                     receiver = self._expr(node.value.func.value)
                     destination = self._expr(node.value.args[0].value)
-                    scale = conversion_scale(
+                    resolved = resolve_conversion(
                         node.value.args[0].value, self.ureg_vars, self.bindings
                     )
-                    if scale is None:
+                    if resolved is None:
                         raise _Unsupported("conversion target lacks a static unit-scale proof")
                     if not isinstance(receiver, QuantityValue) or not _same_unit(
                         receiver, destination
                     ):
                         raise _Unsupported("incompatible explicit unit conversion")
+                    conversion, target = resolved
+                    self.context.bindings.append(conversion)
+                    arg = node.value.func.value
+                    if (
+                        len(self.context.active) == 1
+                        and isinstance(arg, cst.Name)
+                        and arg.value in self.param_objects
+                        and not isinstance(self.param_objects[arg.value].magnitude, np.ndarray)
+                        and self.source.returns_only(node)
+                    ):
+                        # Convert before stripping the original storage unit.
+                        self.source.input_conversion = (arg.value, target)
+                        self.source.replace(node, arg)
+                        return PLAIN
                     self.source.replace(
                         node,
                         cst.BinaryOperation(
-                            node.value.func.value, cst.Divide(), cst.Float(repr(scale))
+                            node.value.func.value,
+                            cst.Divide(),
+                            cst.Float(repr(float(conversion.scale))),
                         ),
                         parenthesize=True,
                     )
@@ -689,13 +707,13 @@ class _UnitInferrer:
                     _Binding(self.module_globals, node.value.value, reg_inst)
                 )
                 try:
-                    quantity = 1 * getattr(reg_inst, name)
+                    unit = getattr(reg_inst, name)
+                    quantity = 1 * unit
+                    conversion = UnitConversion.capture(quantity, (reg_inst, name))
                     self.context.quantity_sources[id(quantity)] = quantity
-                    if not getattr(quantity, "_is_multiplicative", True):
-                        raise _Unsupported("unit constants require multiplicative conversion")
-                    base = quantity.to_base_units()
-                    self.source.replace(node, cst.Float(repr(float(base.magnitude))))
-                    return self.context.canonical_unit(base.units, reg_inst)
+                    self.context.bindings.append(conversion)
+                    self.source.replace(node, cst.Float(repr(float(conversion.scale))))
+                    return self.context.canonical_unit(conversion.base_unit, reg_inst)
                 except Exception:  # noqa: BLE001 — Pint raises varied types for unknown unit names
                     pass
         obj_map = self._get_obj_map(node.value)

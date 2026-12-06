@@ -129,7 +129,8 @@ ruff check src/unit_jit tests/test_unit_safety.py
 
 This is a conservative compiler for its supported operations, not a complete
 Python/Pint equivalence proof. Unsupported control flow and signatures can lose
-acceleration. Registry definitions must remain stable after compilation. In-place
+acceleration. Cached calls recheck embedded unit conversions and the Pint base system. Registry
+settings must remain stable during the call. In-place
 stripping of a shared object is still not safe for concurrent access by another
 thread; a thread-local fast-zone flag does not provide object isolation.
 
@@ -311,7 +312,7 @@ NumPy providing a method does not authorize inventing it on a quantity backend.
 
 This is a finite executable contract for the advertised subset, not a proof of
 equivalence for arbitrary Python, arbitrary backend versions or every floating
-point input. Existing requirements concerning stable registry definitions and
+point input. Existing requirements concerning registry stability during a call and
 exclusive access to objects during in-place stripping still apply. New syntax,
 representations and library capabilities need an admission argument and coverage;
 they must not inherit support merely because an abstract operand looks unitless.
