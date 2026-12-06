@@ -1,0 +1,9 @@
+name = "unitJitProofs"
+defaultTargets = ["UnitJit", "UnitJitTests"]
+testDriver = "UnitJitTests"
+
+[[lean_lib]]
+name = "UnitJit"
+
+[[lean_lib]]
+name = "UnitJitTests"
