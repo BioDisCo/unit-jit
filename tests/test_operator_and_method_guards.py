@@ -21,6 +21,15 @@ def floor_inplace(a, b):
     return a
 
 
+def remainder(a, b):
+    return a % b
+
+
+def remainder_inplace(a, b):
+    a %= b
+    return a
+
+
 def same(a, b):
     return a is b
 
@@ -42,13 +51,18 @@ def reg(request):
     return pytest.importorskip(request.param).UnitRegistry()
 
 
-@pytest.mark.parametrize("operation", [floor, floor_inplace])
+@pytest.mark.parametrize("operation", [floor, floor_inplace, remainder, remainder_inplace])
 @pytest.mark.parametrize(
-    "case", ["scalar_rhs", "scalar_lhs", "compatible", "incompatible", "dimensionless", "zero"]
+    "case",
+    ["scalar_rhs", "scalar_lhs", "compatible", "incompatible", "dimensionless", "zero", "multiple"],
 )
 @pytest.mark.parametrize("array", [False, True])
-def test_quantity_floor_division_retains_backend_semantics(reg, operation, case, array):
+def test_quantity_floor_and_remainder_retain_backend_semantics(reg, operation, case, array):
     def arguments():
+        if case == "multiple":
+            # 3 % 1 is zero, while 0.03 % 0.01 is almost 0.01 in binary64.
+            value = np.array([3.0, -3.0]) if array else 3.0
+            return reg.Quantity(value, "cm"), reg.Quantity(1, "cm")
         value = np.array([5.0, 9.0]) if array else 5.0
         a = reg.Quantity(value, "cm")
         b = {
@@ -77,22 +91,24 @@ def test_quantity_floor_division_retains_backend_semantics(reg, operation, case,
         else:
             with expect_execution(fast, "fallback"):
                 actual = fast(*arguments())
-            if hasattr(expected, "units"):
-                np.testing.assert_allclose(actual.to(expected.units).magnitude, expected.magnitude)
-            else:
-                assert not hasattr(actual, "units")
-                np.testing.assert_equal(actual, expected)
+                if hasattr(expected, "units"):
+                    np.testing.assert_allclose(
+                        actual.to(expected.units).magnitude, expected.magnitude
+                    )
+                else:
+                    assert not hasattr(actual, "units")
+                    np.testing.assert_equal(actual, expected)
 
 
-@pytest.mark.parametrize("operation", [floor, floor_inplace])
+@pytest.mark.parametrize("operation", [floor, floor_inplace, remainder, remainder_inplace])
 @pytest.mark.parametrize("numba", [False, True])
-def test_plain_floor_division_stays_fast(operation, numba):
+def test_plain_floor_and_remainder_stay_fast(operation, numba):
     if numba:
         pytest.importorskip("numba")
     fast = unit_jit(operation, use_numba=numba)
     with expect_execution(fast):
         actual = fast(np.array([5, 9]), 2)
-    np.testing.assert_equal(actual, [2, 4])
+    np.testing.assert_equal(actual, operation(np.array([5, 9]), 2))
 
 
 def counted_floor(counter, a, b):

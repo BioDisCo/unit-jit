@@ -143,6 +143,11 @@ class LambdaValue:
 # ---------------------------------------------------------------------------
 
 
+def _floor_or_mod_unit(left: AbstractValue, right: AbstractValue) -> AbstractValue:
+    """Base-unit conversion can round across an integer quotient boundary."""
+    return PLAIN if left is PLAIN and right is PLAIN else _UNKNOWN
+
+
 def _unit_mul(u1: AbstractValue, u2: AbstractValue) -> AbstractValue:
     if u1 is _UNKNOWN or u2 is _UNKNOWN:
         return _UNKNOWN

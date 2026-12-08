@@ -43,6 +43,7 @@ from ._values import (
     QuantityValue,
     SequenceValue,
     _copy_env,
+    _floor_or_mod_unit,
     _join,
     _known,
     _same_unit,
@@ -1066,10 +1067,8 @@ class _UnitInferrer:
                 return left
             if isinstance(op, cst.Multiply):
                 return _unit_mul(left, right)
-            if isinstance(op, cst.FloorDivide):
-                if left is not PLAIN or right is not PLAIN:
-                    raise _Unsupported("quantity floor division requires backend semantics")
-                return PLAIN
+            if isinstance(op, (cst.FloorDivide, cst.Modulo)):
+                return _floor_or_mod_unit(left, right)
             if isinstance(op, cst.Divide):
                 return _unit_div(left, right)
             if isinstance(op, cst.Power):
@@ -1081,8 +1080,6 @@ class _UnitInferrer:
                     return PLAIN
                 exp = _eval_literal(right_node) if right_node is not None else None
                 return _unit_pow(left, exp) if exp is not None else _UNKNOWN
-            if isinstance(op, cst.Modulo):
-                return left if _same_unit(left, right) else _UNKNOWN
         except TypeError:
             raise
         except Exception:

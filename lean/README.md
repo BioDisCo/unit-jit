@@ -10,6 +10,8 @@ Lean reads `_p`, `_mul2`, `_unit_mul` and `_unit_div` directly from the producti
 
 For known results, the exponent of each base dimension is the sum of the operand exponents for multiplication and their ordered difference for division. In particular, a plain numerator negates the denominator’s exponents. The proof covers arbitrary rational exponents and assumes the stated dimension laws for successful backend operations, including registry construction and conversion to base units. This theorem concerns inferred units. It makes no precision claim about numerical magnitudes. [Pinned Python fragment](https://github.com/BioDisCo/language-semantics/tree/python-lean-v0.2.0/python-lean)
 
+For floor division and remainder, Lean checks the Python admission rule for every pair of abstract operand identities. The rule admits stripped arithmetic only when both operands are plain. Backend comparisons cover `//`, `%` and their in-place forms on quantities. [Admission rule](UnitJitSource/QuotientAdmission.lean) · [Regression tests](../tests/test_operator_and_method_guards.py)
+
 ## Checking the complete direct-read plan
 
 For `return speed.to(reg.km / reg.hour).magnitude`, an opt-in checker compares the prepared plan with the Python source. If the checker accepts and the registry stays stable during the call, the plan gives the same magnitude or conversion error as the backend. The proof assumes the Python bridge faithfully represents the running plan.
