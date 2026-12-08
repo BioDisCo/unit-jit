@@ -1,9 +1,24 @@
 name = "unitJitProofs"
-defaultTargets = ["UnitJit", "UnitJitTests"]
+defaultTargets = ["UnitJit", "UnitJitTests", "UnitJitSource"]
 testDriver = "UnitJitTests"
+
+[[require]]
+name = "pythonLean"
+git = "https://github.com/BioDisCo/language-semantics.git"
+rev = "539a1337529d0e239ff382698987337b2b4bc586"
+subDir = "python-lean"
 
 [[lean_lib]]
 name = "UnitJit"
 
 [[lean_lib]]
 name = "UnitJitTests"
+
+[[input_file]]
+name = "callRulesPython"
+path = "../src/unit_jit/_calls.py"
+text = true
+
+[[lean_lib]]
+name = "UnitJitSource"
+needs = ["callRulesPython"]

@@ -1,4 +1,5 @@
 import UnitJit
+import UnitJitSource
 
 /-! Regression examples checked by the Lean kernel during the default build. -/
 
