@@ -6,7 +6,7 @@ Lean proves that the supported scalar sums, products and counted loops preserve 
 
 ## Proofs about the Python implementation
 
-Lean reads two unit-inference rules directly from [`_calls.py`](../src/unit_jit/_calls.py) with the [shared Python semantics](https://github.com/BioDisCo/language-semantics/tree/539a1337529d0e239ff382698987337b2b4bc586/python-lean). For every argument list, `_p` preserves the first argument’s unit, or returns `PLAIN` for an empty list. With two or more arguments, `_mul2` passes the first two units in order to `_unit_mul` and propagates its result. With fewer arguments, it uses `_p`. The latter proof assumes the supplied behavior of `_unit_mul`. Lake tracks the Python file so editing either function rechecks its theorem. [Source proofs](UnitJitSource/CallRules.lean)
+Lean reads two unit-inference rules directly from [`_calls.py`](../src/unit_jit/_calls.py) with the [shared Python semantics](https://github.com/BioDisCo/language-semantics/tree/python-lean-v0.1.0/python-lean). For every argument list, `_p` preserves the first argument’s unit, or returns `PLAIN` for an empty list. With two or more arguments, `_mul2` passes the first two units in order to `_unit_mul` and propagates its result. With fewer arguments, it uses `_p`. The latter proof assumes the supplied behavior of `_unit_mul`. Lake tracks the Python file so editing either function rechecks its theorem. [Source proofs](UnitJitSource/CallRules.lean)
 
 ## Checking the complete direct-read plan
 
