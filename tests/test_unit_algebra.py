@@ -9,7 +9,7 @@ from unit_jit._values import _UNKNOWN, PLAIN, QuantityValue, _unit_div, _unit_mu
 def test_product_quotient_and_reciprocal(backend):
     registry = pytest.importorskip(backend).UnitRegistry()
     length, time = registry.centimeter, registry.second
-    x, y = QuantityValue(length), QuantityValue(time)
+    x, y = QuantityValue(length, registry), QuantityValue(time, registry)
     assert _unit_mul(x, y).unit == length * time
     assert _unit_div(x, y).unit == length / time
     assert _unit_div(y, x).unit == time / length
@@ -28,7 +28,7 @@ def test_backend_exception_falls_back():
         def __truediv__(self, other):
             raise ValueError
 
-    value = QuantityValue(Reject())
+    value = QuantityValue(Reject(), None)
     assert _unit_mul(value, value) is _UNKNOWN
     assert _unit_div(value, value) is _UNKNOWN
     assert _unit_div(PLAIN, value) is _UNKNOWN

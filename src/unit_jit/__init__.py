@@ -20,7 +20,8 @@ Rewrites applied inside the fast zone:
 Quantity attributes on objects (e.g. self.params.alpha) are handled via
 in-place stripping: at the outermost boundary, all Pint Quantity attrs are
 replaced with their SI magnitudes directly on the original object.  After
-the call the units are restored, re-wrapping the (now updated) float arrays.
+the call untouched fields recover their original objects. Replaced quantity
+magnitudes are wrapped using their base units.
 This makes stateful simulations work correctly: mutations inside the JIT
 loop go to the original object and are visible after the call.
 """
@@ -54,6 +55,7 @@ from unit_jit._execution import (
 from unit_jit._execution import (
     trace_execution as trace_execution,
 )
+from unit_jit._fields import FieldJournal
 from unit_jit._inferrer import (  # noqa: E402
     _QUANTITY_DISPATCH,
     _QUANTITY_TYPES,
@@ -74,30 +76,12 @@ _log = logging.getLogger(__name__)
 
 _fast_zone = threading.local()
 
-# Sentinel used in the saved list to signal a NamedTuple restore (see _strip_inplace).
-_NT_RESTORE: object = object()
-
 
 def _in_fast_zone() -> bool:
     return getattr(_fast_zone, "active", False)
 
 
 # Boundary helpers
-
-
-def _restore_inplace(saved: list[tuple[Any, str, Any, Any]]) -> None:
-    """Restore every journaled field, including after preparation fails."""
-    errors: list[Exception] = []
-    for obj, name, registry, units in reversed(saved):
-        try:
-            if registry is _NT_RESTORE:
-                obj.__dict__[name] = units
-            else:
-                obj.__dict__[name] = registry.Quantity(obj.__dict__[name], units)
-        except Exception as exc:
-            errors.append(exc)
-    if errors:
-        raise ExceptionGroup("failed to restore JIT argument fields", errors)
 
 
 def _base_quantity(arg: Any) -> Any:
@@ -107,10 +91,10 @@ def _base_quantity(arg: Any) -> Any:
 
 def _prepare_arg(
     arg: Any,
-    stripped: list[tuple[Any, str, Any, Any]],
+    journal: FieldJournal,
     memo: dict[int, Any] | None = None,
 ) -> Any:
-    """Convert one argument graph, journaling changes before recursive preparation."""
+    """Prepare an argument graph, recording each field before replacing it."""
     if memo is None:
         memo = {}
     if isinstance(arg, _QUANTITY_TYPES):
@@ -124,13 +108,13 @@ def _prepare_arg(
     if isinstance(arg, list):
         result: list[Any] = []
         memo[id(arg)] = result
-        result.extend(_prepare_arg(el, stripped, memo) for el in arg)
+        result.extend(_prepare_arg(el, journal, memo) for el in arg)
         return result
     if isinstance(arg, tuple):
         # A tuple -> object -> same tuple cycle is broken by pre-registering the
         # original tuple. Its object's fields are prepared independently below.
         memo[id(arg)] = arg
-        fields = [_prepare_arg(el, stripped, memo) for el in arg]
+        fields = [_prepare_arg(el, journal, memo) for el in arg]
         result_tuple = type(arg)._make(fields) if hasattr(type(arg), "_fields") else tuple(fields)
         memo[id(arg)] = result_tuple
         return result_tuple
@@ -138,27 +122,26 @@ def _prepare_arg(
     for name, value in list(getattr(arg, "__dict__", {}).items()):
         if isinstance(value, _QUANTITY_TYPES):
             base = _base_quantity(value)
-            stripped.append((arg, name, value._REGISTRY, base.units))
-            arg.__dict__[name] = base.magnitude
+            journal.install(arg.__dict__, name, base.magnitude, base.units)
         elif isinstance(value, (tuple, list)):
-            stripped.append((arg, name, _NT_RESTORE, value))
-            arg.__dict__[name] = _prepare_arg(value, stripped, memo)
+            prepared = _prepare_arg(value, journal, memo)
+            journal.install(arg.__dict__, name, prepared)
         else:
-            _prepare_arg(value, stripped, memo)
+            _prepare_arg(value, journal, memo)
     return arg
 
 
 @contextmanager
 def _prepared(bound: inspect.BoundArguments):
     """Own the conversion memo and rollback journal for one body invocation."""
-    journal: list[tuple[Any, str, Any, Any]] = []
+    journal = FieldJournal()
     try:
         memo: dict[int, Any] = {}
         for name, value in bound.arguments.items():
             bound.arguments[name] = _prepare_arg(value, journal, memo)
         yield
     finally:
-        _restore_inplace(journal)
+        journal.restore()
 
 
 def _wrap(result: Any, unit_info: AbstractValue, wrap_ureg: UnitRegistry | None) -> Any:
@@ -221,6 +204,7 @@ class _Plan:
     callees: dict[Callable[..., Any], Callable[..., Any]]
     bindings: tuple[_Binding | DispatchBinding | CallableBinding | UnitConversion, ...]
     schema: dict[str, Any]
+    quantity_field_writes: frozenset[str]
 
     def valid(self) -> bool:
         if _base_system(self.registry) != self.base_system:
@@ -288,6 +272,7 @@ def _make_plan(
         callees,
         tuple(context.bindings),
         schema,
+        frozenset(context.quantity_field_writes),
     )
 
 
@@ -301,11 +286,12 @@ def _get_plan(wrapper: Callable[..., Any], bound: inspect.BoundArguments) -> _Pl
         try:
             if cached is not None and not cached.valid():
                 return None
-            schema = argument_schema(bound.arguments)
+            ambiguous_fields: set[str] = set()
+            schema = argument_schema(bound.arguments, ambiguous_fields)
             if cached is not None:
                 if not check_schema(cached.schema, schema):
                     return None
-                return cached
+                return cached if cached.quantity_field_writes.isdisjoint(ambiguous_fields) else None
             context = _InferenceContext()
             units, registry = infer_return_units(
                 func,
@@ -325,7 +311,7 @@ def _get_plan(wrapper: Callable[..., Any], bound: inspect.BoundArguments) -> _Pl
             )
             return None
         _states[wrapper] = plan
-        return plan
+        return plan if plan.quantity_field_writes.isdisjoint(ambiguous_fields) else None
 
 
 def prepare[**P, R](func: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> Callable[P, R]:

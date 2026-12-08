@@ -1,13 +1,16 @@
 """Shared representation and callable assumptions for fast-path admission."""
 
+import builtins
 import functools
 import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
+from operator import contains
 from types import SimpleNamespace
 from weakref import WeakKeyDictionary
 
 import numpy as np
+import pint
 
 
 # functools.wraps copies a function's attributes, including __wrapped__.
@@ -30,6 +33,47 @@ def original_function(function):
 _NATIVE_NUMBERS = frozenset((bool, int, float, complex)) | frozenset(
     cls for cls in np.sctypeDict.values() if issubclass(cls, (np.number, np.bool_))
 )
+
+
+def is_multiplicative_quantity(quantity) -> bool:
+    """Ask the quantity's backend whether its units allow multiplicative arithmetic."""
+    try:
+        if isinstance(quantity, pint.Quantity):
+            return quantity._is_multiplicative is True
+        # pintrs Unit.__str__ uses canonical names. Display symbols can be reassigned.
+        return quantity._REGISTRY._is_non_multiplicative(builtins.str(quantity.units)) is False
+    except Exception:
+        # A missing or failed classifier leaves the operation to the original backend.
+        return False
+
+
+def _unit_components(quantity):
+    """Canonical (name, exponent) pairs, independent of aliases and display format."""
+    if isinstance(quantity, pint.Quantity):
+        return quantity.unit_items()
+    return quantity.units._units_dict()
+
+
+def can_strip_quantity(quantity) -> bool:
+    """A multiplicative unit can still carry a temperature-difference marker."""
+    try:
+        return is_multiplicative_quantity(quantity) and not any(
+            map(_is_delta_component, _unit_components(quantity))
+        )
+    except Exception:
+        return False
+
+
+def _is_delta_component(component):
+    return contains(component[0], "delta_")
+
+
+def base_unit(quantity):
+    """Resolve the unit without converting or copying an array of magnitudes."""
+    unit = quantity.units
+    if not isinstance(quantity, pint.Quantity):
+        unit = str(unit)
+    return quantity._REGISTRY.get_base_units(unit)[1]
 
 
 def native_scalar(value):

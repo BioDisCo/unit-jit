@@ -29,6 +29,16 @@ name = "inferrerPython"
 path = "../src/unit_jit/_inferrer.py"
 text = true
 
+[[input_file]]
+name = "admissionPython"
+path = "../src/unit_jit/_admission.py"
+text = true
+
+[[input_file]]
+name = "fieldsPython"
+path = "../src/unit_jit/_fields.py"
+text = true
+
 [[lean_lib]]
 name = "UnitJitSource"
-needs = ["callRulesPython", "unitAlgebraPython", "inferrerPython"]
+needs = ["callRulesPython", "unitAlgebraPython", "inferrerPython", "admissionPython", "fieldsPython"]

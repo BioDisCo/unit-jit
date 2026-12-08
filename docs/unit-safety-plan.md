@@ -52,7 +52,7 @@ magnitudes and unit scales are not part of the schema.
 A cached fast path rejects changes in dimensions, quantity presence or required
 structure before stripping any fields. A different concrete object implementation
 or callable uses the original function. Mixed registries, unsupported objects,
-object arrays, and offset/logarithmic quantities use Pint fallback.
+object arrays, and offset/logarithmic quantities use the original backend. Argument admission and conversion capture require multiplicative units and reject a canonical component containing `delta_`, including in products and quotients. The cache and branch joins compare exact base units within the originating registry.
 
 ## S2: Shared abstract values and joins
 
@@ -107,7 +107,15 @@ assignment instead of reattaching metre units.
 
 Argument conversion uses one graph memo and restoration journal per boundary.
 Preparation is inside `try/finally`, so a later conversion failure restores fields
-already stripped. After execution, restored fields retain supported state updates.
+already stripped. Each entry saves the original field reference before replacing it.
+Reverse-order cleanup reinstates that reference for untouched fields and wraps
+computed replacements in their base unit. This preserves shared quantities,
+their stored units and their original array storage across read-only calls.
+Inference tracks quantity field writes in the body and its callees. Assignments
+that may transfer a reference use the backend. A cached arithmetic writer also
+uses the backend when a field with a written name has a magnitude type other
+than a built-in float or an ordinary NumPy array, since scalar results may reuse
+an object. This guard also applies on the first call.
 Restoration attempts every journal entry and reports failures instead of silently
 leaving raw floats. There is no retry after fast execution starts, avoiding duplicate
 mutations, random draws or other effects.
@@ -235,7 +243,7 @@ corresponding contracts and, when options are supplied, also require a concrete
 receiver whose backend signature accepts them. Known library implementations are
 checked against captured callable identities.
 
-Variadic min/max join every data operand. Sum's explicit start, numeric
+Built-in min/max use backend execution for quantity candidates, including elements of a list or tuple. Sum's explicit start, numeric
 initial/prepend/append values, dtype conversions, output storage and callbacks
 retain original-backend semantics through fallback. Quantity sequences require
 an explicit sequence-data contract; numeric NumPy coercion of quantity lists is
@@ -247,7 +255,7 @@ assignments/lambdas, comprehension shadowing, use before assignment, module and
 builtin parameters, conversion targets, positional/keyword options, extra selector
 operands, defaults, callbacks, output mutation, and replaced library callables.
 Trace assertions distinguish error-preserving fallback from genuine stripped
-execution. Compatible min/max operands, bound data keywords, scale-independent
+execution. Plain numeric min/max operands, bound data keywords, scale-independent
 controls and supported Numba calls remain fast.
 
 

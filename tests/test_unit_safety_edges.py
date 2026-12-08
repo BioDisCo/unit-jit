@@ -272,12 +272,12 @@ def update_pair(pair, divisor):
 def test_restoration_failure_does_not_skip_other_fields(monkeypatch, divisor):
     fast = unit_jit(update_pair)
     with expect_execution(fast):
-        fast(SimpleNamespace(x=1 * ureg.m, y=2 * ureg.s), 1)
-    pair = SimpleNamespace(x=1 * ureg.m, y=2 * ureg.s)
+        fast(SimpleNamespace(x=1.0 * ureg.m, y=2.0 * ureg.s), 1)
+    pair = SimpleNamespace(x=1.0 * ureg.m, y=2.0 * ureg.s)
     quantity = ureg.Quantity
 
     def construct(value, units):
-        if units == ureg.m:
+        if units == ureg.s:
             raise RuntimeError("injected restoration failure")
         return quantity(value, units)
 
@@ -285,7 +285,7 @@ def test_restoration_failure_does_not_skip_other_fields(monkeypatch, divisor):
     with pytest.raises(ExceptionGroup, match="restore") as caught:
         fast(pair, divisor)
     assert str(caught.value.exceptions[0]) == "injected restoration failure"
-    assert_same(pair.y, 6 * ureg.s)
+    assert_same(pair.x, 2 * ureg.m)
     assert not runtime._in_fast_zone()
     if divisor == 0:
         assert isinstance(caught.value.__context__, ZeroDivisionError)

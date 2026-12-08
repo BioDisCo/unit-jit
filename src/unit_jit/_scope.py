@@ -9,6 +9,8 @@ import libcst as cst
 from libcst.metadata import MetadataWrapper, ScopeProvider
 from libcst.metadata.scope_provider import BuiltinScope, GlobalScope
 
+from ._admission import can_strip_quantity
+
 
 class LexicalBindings:
     def __init__(self, tree: cst.Module, nonlocals: tuple[str, ...] = ()) -> None:
@@ -44,8 +46,10 @@ class UnitConversion:
 
     @classmethod
     def capture(cls, quantity, attribute=None):
-        if not getattr(quantity, "_is_multiplicative", True):
-            raise ValueError("conversion requires a multiplicative unit")
+        if not can_strip_quantity(quantity):
+            raise ValueError(
+                "conversion requires a multiplicative unit with interchangeable base representation"
+            )
         base = quantity.to_base_units()
         scale = float(base.magnitude)
         if not isfinite(scale) or scale <= 0:

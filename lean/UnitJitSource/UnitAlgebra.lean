@@ -46,7 +46,7 @@ inductive Object (U Q R : Type) where
   | unit (u : U)
   | quantity (q : Q)
   | registry (r : R)
-  | wrapper | makeOne (r : R) | toBase (q : Q)
+  | typeFn | quantityClass | atomClass | wrapper | makeOne (r : R) | toBase (q : Q)
   | integer (i : Int) | boolean (b : Bool)
 
 /-- Missing interpretations and backend exceptions have distinct outcomes. -/
@@ -58,22 +58,28 @@ private def operations (b : Backend U Q R) : Protected.Operations (Object U Q R)
   boolean b := .ok (.boolean b)
   truth | .boolean x => .ok x | _ => .error .unsupported
   identical
+    | .quantityClass, .quantityClass => .ok true
+    | .atomClass, .quantityClass => .ok false
     | .operand .plain, .operand .plain | .operand .unknown, .operand .unknown => .ok true
     | .operand _, .operand .plain | .operand _, .operand .unknown => .ok false
     | _, _ => .error .unsupported
   name
     | "PLAIN" => .ok (.operand .plain)
     | "_UNKNOWN" => .ok (.operand .unknown)
-    | "QuantityValue" => .ok .wrapper
+    | "type" => .ok .typeFn
+    | "QuantityValue" => .ok .quantityClass
     | _ => .error .unsupported
   attr
     | .operand (.quantity u), "unit" => .ok (.unit u)
-    | .operand (.quantity u), "_REGISTRY" => Object.registry <$> external (b.registry u)
+    | .operand (.quantity _), "with_unit" => .ok .wrapper
+    | .operand (.quantity u), "registry" => Object.registry <$> external (b.registry u)
     | .registry r, "Quantity" => .ok (.makeOne r)
     | .quantity q, "to_base_units" => .ok (.toBase q)
     | .quantity q, "units" => Object.unit <$> external (b.units q)
     | _, _ => .error .unsupported
   apply
+    | .typeFn, [.operand (.quantity _)] => .ok .quantityClass
+    | .typeFn, [.operand _] => .ok .atomClass
     | .wrapper, [.unit u] => .ok (.operand (.quantity u))
     | .makeOne r, [.integer 1] => Object.quantity <$> external (b.one r none)
     | .makeOne r, [.integer 1, .unit u] => Object.quantity <$> external (b.one r (some u))

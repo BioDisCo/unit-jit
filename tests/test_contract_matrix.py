@@ -180,9 +180,18 @@ def test_catalogue_matches_backend_and_observes_execution(cases, registry, entry
                 with trace_execution() as trace:
                     actual = wrapped(value)
                 assert_same(actual, expected)
+                if entry in {
+                    "np.arcsin",
+                    "np.arccos",
+                    "np.arctan",
+                    "np.arcsinh",
+                    "np.arccosh",
+                    "np.arctanh",
+                }:
+                    assert actual.units == expected.units == registry.radian
                 assert len(trace.calls) == 1
                 assert trace.calls[0].finished
-                assert trace.calls[0].path == "fast"
+                assert trace.calls[0].path == ("fallback" if entry in {"min", "max"} else "fast")
                 if trace.calls[0].path == "fast":
                     assert not isinstance(trace.calls[0].arguments["x"], QuantitySnapshot)
                     assert not isinstance(trace.calls[0].result, QuantitySnapshot)

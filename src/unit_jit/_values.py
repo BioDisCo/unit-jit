@@ -8,6 +8,8 @@ from typing import Any
 
 import libcst as cst
 
+from ._admission import base_unit
+
 
 class Atom(Enum):
     PLAIN = auto()
@@ -20,20 +22,30 @@ _UNKNOWN = Atom.UNKNOWN
 _SENTINEL = Atom.NO_RETURN
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class QuantityValue:
     unit: Any
+    registry: Any
+
+    def __eq__(self, other):
+        if not isinstance(other, QuantityValue):
+            return NotImplemented
+        return self.registry is other.registry and self.unit == other.unit
 
     @property
     def dimensionality(self):
         return self.unit.dimensionality
 
-    @property
-    def _REGISTRY(self):
-        return self.unit._REGISTRY
+    def with_unit(self, unit) -> QuantityValue:
+        return QuantityValue(unit, self.registry)
 
     def __str__(self):
         return str(self.unit)
+
+
+def base_representation(quantity) -> QuantityValue:
+    """Bind the base unit to the originating quantity's registry (including on pintrs)."""
+    return QuantityValue(base_unit(quantity), quantity._REGISTRY)
 
 
 class ObjectValue(dict[str, "AbstractValue"]):
@@ -67,7 +79,7 @@ def _same_unit(
     if left is right:
         return True
     if isinstance(left, QuantityValue) and isinstance(right, QuantityValue):
-        return left._REGISTRY is right._REGISTRY and left.dimensionality == right.dimensionality
+        return left == right
     return False
 
 
@@ -143,6 +155,13 @@ class LambdaValue:
 # ---------------------------------------------------------------------------
 
 
+def _plain_addition_unit(quantity: AbstractValue) -> AbstractValue:
+    """Adding a plain zero can preserve a unit that adding a nonzero number discards."""
+    if isinstance(quantity, QuantityValue):
+        return quantity if quantity.unit == quantity.registry.dimensionless else _UNKNOWN
+    return PLAIN if quantity is PLAIN else _UNKNOWN
+
+
 def _floor_or_mod_unit(left: AbstractValue, right: AbstractValue) -> AbstractValue:
     """Base-unit conversion can round across an integer quotient boundary."""
     return PLAIN if left is PLAIN and right is PLAIN else _UNKNOWN
@@ -155,8 +174,10 @@ def _unit_mul(u1: AbstractValue, u2: AbstractValue) -> AbstractValue:
         return u2
     if u2 is PLAIN:
         return u1
+    if type(u1) is not QuantityValue or type(u2) is not QuantityValue:
+        return _UNKNOWN
     try:
-        return QuantityValue(u1.unit * u2.unit)
+        return u1.with_unit(u1.unit * u2.unit)
     except Exception:  # noqa: BLE001 — Pint raises UndefinedUnitError, DimensionalityError, etc.
         return _UNKNOWN
 
@@ -168,11 +189,15 @@ def _unit_div(u1: AbstractValue, u2: AbstractValue) -> AbstractValue:
         return PLAIN
     if u2 is PLAIN:
         return u1
+    if type(u2) is not QuantityValue:
+        return _UNKNOWN
     try:
         if u1 is PLAIN:
-            reg = u2._REGISTRY  # noqa: SLF001
-            return QuantityValue((reg.Quantity(1) / reg.Quantity(1, u2.unit)).to_base_units().units)
-        return QuantityValue(u1.unit / u2.unit)
+            reg = u2.registry
+            return u2.with_unit((reg.Quantity(1) / reg.Quantity(1, u2.unit)).to_base_units().units)
+        if type(u1) is not QuantityValue:
+            return _UNKNOWN
+        return u1.with_unit(u1.unit / u2.unit)
     except Exception:  # noqa: BLE001 — Pint raises UndefinedUnitError, DimensionalityError, etc.
         return _UNKNOWN
 
@@ -182,8 +207,10 @@ def _unit_pow(u: AbstractValue, exp: float) -> AbstractValue:
         return _UNKNOWN
     if u is PLAIN:
         return PLAIN
+    if not isinstance(u, QuantityValue):
+        return _UNKNOWN
     try:
-        return QuantityValue(u.unit**exp)
+        return u.with_unit(u.unit**exp)
     except Exception:  # noqa: BLE001 — Pint raises UndefinedUnitError, DimensionalityError, etc.
         return _UNKNOWN
 

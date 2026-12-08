@@ -46,11 +46,13 @@ from ._values import (
     _floor_or_mod_unit,
     _join,
     _known,
+    _plain_addition_unit,
     _same_unit,
     _unit_div,
     _unit_mul,
     _unit_pow,
     _Unsupported,
+    base_representation,
     contains_quantity,
 )
 
@@ -114,20 +116,18 @@ class _InferenceContext:
     bindings: list[_Binding | DispatchBinding | CallableBinding | UnitConversion] = field(
         default_factory=list
     )
+    quantity_field_writes: set[str] = field(default_factory=set)
     array_inputs: bool = False
-    units: dict[tuple[Any, ...], Any] = field(default_factory=dict)
+    units: dict[Any, QuantityValue] = field(default_factory=dict)
     registry: Any = None
     quantity_sources: dict[int, Any] = field(default_factory=dict)
 
-    def canonical_unit(self, unit: Any, registry: Any) -> QuantityValue:
-        """Intern equivalent abstract units using their verified registry origin."""
-        if isinstance(unit, QuantityValue):
-            unit = unit.unit
-        if self.registry is not None and registry is not self.registry:
+    def canonical_unit(self, value: QuantityValue) -> QuantityValue:
+        """Intern equal base units within the originating quantity registry."""
+        if self.registry is not None and value.registry is not self.registry:
             raise _Unsupported("multiple quantity registries require original execution")
-        self.registry = registry
-        key = tuple(sorted(unit.dimensionality.items()))
-        return self.units.setdefault(key, QuantityValue(unit))
+        self.registry = value.registry
+        return self.units.setdefault(value.unit, value)
 
 
 # All methods on np.random.Generator that return plain (dimensionless) int/float/ndarray.
@@ -198,12 +198,12 @@ def _argument_units(
     if isinstance(arg, _QUANTITY_TYPES):
         if context is not None and isinstance(arg.magnitude, np.ndarray):
             context.array_inputs = True
-        base_unit = arg.to_base_units().units
+        value = base_representation(arg)
         if context is not None:
             context.quantity_sources[id(arg)] = arg
         if context is None:
-            return QuantityValue(base_unit)
-        return context.canonical_unit(base_unit, arg._REGISTRY)
+            return value
+        return context.canonical_unit(value)
     if id(arg) in memo:
         return memo[id(arg)]
     if isinstance(arg, (list, tuple)):
@@ -389,9 +389,17 @@ class _UnitInferrer:
         if isinstance(node, cst.Assign):
             unit = self._expr(node.value)
             for t in node.targets:
-                self._bind(t.target, unit)
+                self._bind(
+                    t.target,
+                    unit,
+                    computed=len(node.targets) == 1 and isinstance(node.value, cst.BinaryOperation),
+                )
         elif isinstance(node, cst.AnnAssign) and node.value is not None:
-            self._bind(node.target, self._expr(node.value))
+            self._bind(
+                node.target,
+                self._expr(node.value),
+                computed=isinstance(node.value, cst.BinaryOperation),
+            )
         elif isinstance(node, cst.AugAssign):
             lhs = self._expr(node.target)
             if self.context.array_inputs and contains_quantity(lhs):
@@ -408,7 +416,9 @@ class _UnitInferrer:
             }
             base_op = _aug_to_binop.get(type(node.operator), node.operator)
             self._bind(
-                node.target, _known(self._binop(base_op, lhs, self._expr(node.value), node.value))
+                node.target,
+                _known(self._binop(base_op, lhs, self._expr(node.value), node.value)),
+                computed=True,
             )
         elif isinstance(node, cst.Return):
             if self._loop_depth:
@@ -427,7 +437,7 @@ class _UnitInferrer:
         else:
             raise _Unsupported(f"unsupported statement: {type(node).__name__}")
 
-    def _bind(self, target: Any, unit: Any) -> None:
+    def _bind(self, target: Any, unit: Any, *, computed: bool = False) -> None:
         self._checked.add(id(target))
         if isinstance(target, cst.Name):
             self.env[target.value] = unit
@@ -441,6 +451,12 @@ class _UnitInferrer:
             existing = self._expr(target)
             if not _same_unit(existing, unit) or isinstance(unit, (ObjectValue, SequenceValue)):
                 raise _Unsupported("attribute assignment changes its unit schema")
+            if isinstance(unit, QuantityValue):
+                if not computed:
+                    raise _Unsupported(
+                        "quantity field rebinding may transfer an existing reference"
+                    )
+                self.context.quantity_field_writes.add(target.attr.value)
         elif isinstance(target, cst.Subscript):
             self._indices(target)
             existing = self._expr(target.value)
@@ -661,8 +677,11 @@ class _UnitInferrer:
                     )
                     if resolved is None:
                         raise _Unsupported("conversion target lacks a static unit-scale proof")
-                    if not isinstance(receiver, QuantityValue) or not _same_unit(
-                        receiver, destination
+                    if (
+                        not isinstance(receiver, QuantityValue)
+                        or not isinstance(destination, QuantityValue)
+                        or receiver.registry is not destination.registry
+                        or receiver.dimensionality != destination.dimensionality
                     ):
                         raise _Unsupported("incompatible explicit unit conversion")
                     conversion, target = resolved
@@ -704,7 +723,9 @@ class _UnitInferrer:
                     self.context.quantity_sources[id(quantity)] = quantity
                     self.context.bindings.append(conversion)
                     self.source.replace(node, cst.Float(repr(float(conversion.scale))))
-                    return self.context.canonical_unit(conversion.base_unit, reg_inst)
+                    return self.context.canonical_unit(
+                        QuantityValue(conversion.base_unit, reg_inst)
+                    )
                 except Exception:  # noqa: BLE001 — Pint raises varied types for unknown unit names
                     pass
         obj_map = self._get_obj_map(node.value)
@@ -1023,7 +1044,7 @@ class _UnitInferrer:
     def _binop(self, op: Any, left: Any, right: Any, right_node: Any = None) -> AbstractValue:
         result = self._binop_impl(op, left, right, right_node)
         if isinstance(result, QuantityValue) and self.context.registry is not None:
-            return self.context.canonical_unit(result, self.context.registry)
+            return self.context.canonical_unit(result)
         return result
 
     def _binop_impl(self, op: Any, left: Any, right: Any, right_node: Any = None) -> AbstractValue:
@@ -1047,11 +1068,7 @@ class _UnitInferrer:
                     return _UNKNOWN
                 if left is PLAIN or right is PLAIN:
                     quantity = left if left is not PLAIN else right
-                    if quantity is not PLAIN and quantity.dimensionality:
-                        # A numeric parameter may be zero. Preserve Pint's value-dependent
-                        # exception by falling back rather than guessing from the first call.
-                        return _UNKNOWN
-                    return quantity
+                    return _plain_addition_unit(quantity)
                 if left.dimensionality != right.dimensionality:
                     msg = (
                         f"cannot add/subtract {left} and {right}: "
@@ -1059,7 +1076,7 @@ class _UnitInferrer:
                     )
                     _log.warning("dimension mismatch: %s", msg)
                     raise TypeError(msg)
-                if left._REGISTRY is not right._REGISTRY:
+                if left.registry is not right.registry:
                     return _UNKNOWN
                 return left
             if isinstance(op, cst.Multiply):

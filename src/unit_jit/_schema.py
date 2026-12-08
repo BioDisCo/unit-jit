@@ -4,12 +4,13 @@ from typing import Any
 
 import numpy as np
 
-from ._admission import native_scalar, plain_storage
+from ._admission import can_strip_quantity, native_scalar, plain_storage
 from ._dispatch import instance_overrides
 from ._inferrer import _QUANTITY_TYPES, _Unsupported
+from ._values import base_representation
 
 
-def argument_schema(arguments: dict[str, Any]) -> dict[str, Any]:
+def argument_schema(arguments: dict[str, Any], ambiguous_fields: set[str]) -> dict[str, Any]:
     """Describe dimensions, representations and aliases after signature binding.
 
     Quantity magnitudes and unit scales are deliberately absent. Homogeneous
@@ -19,18 +20,28 @@ def argument_schema(arguments: dict[str, Any]) -> dict[str, Any]:
     seen: dict[int, int] = {}
     registries: set[int] = set()
 
-    def visit(value: Any) -> Any:
+    def visit(value: Any, field: str | None = None) -> Any:
         if isinstance(value, _QUANTITY_TYPES):
-            if not getattr(value, "_is_multiplicative", True):
-                raise _Unsupported("offset and logarithmic units require Pint")
+            if not can_strip_quantity(value):
+                raise _Unsupported("quantity requires backend unit arithmetic")
+            try:
+                result_unit = base_representation(value)
+            except Exception as exc:
+                raise _Unsupported("backend base unit unavailable") from exc
+            magnitude = value.magnitude
+            if field is not None and type(magnitude) not in (float, np.ndarray):
+                # Small integers and other scalar representations may reuse an object
+                # for an arithmetic result. Identity cannot then witness a field write.
+                ambiguous_fields.add(field)
             registries.add(id(value._REGISTRY))
             return (
                 "quantity",
                 id(value._REGISTRY),
                 tuple(sorted(value.dimensionality.items())),
-                isinstance(value.magnitude, np.ndarray),
+                result_unit,
+                isinstance(magnitude, np.ndarray),
                 type(value),
-                type(value.magnitude) if isinstance(value.magnitude, np.ndarray) else None,
+                type(magnitude) if isinstance(magnitude, np.ndarray) else None,
                 instance_overrides(value),
             )
         if native_scalar(value):
@@ -74,7 +85,7 @@ def argument_schema(arguments: dict[str, Any]) -> dict[str, Any]:
             return (
                 "object",
                 type(value),
-                tuple((name, visit(item)) for name, item in sorted(vars(value).items())),
+                tuple((name, visit(item, name)) for name, item in sorted(vars(value).items())),
             )
         raise _Unsupported(f"unsupported argument type: {type(value).__name__}")
 

@@ -1,5 +1,6 @@
 """Differential regressions and liveness checks for scope and call contracts."""
 
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -158,12 +159,53 @@ def test_all_selector_operands_are_checked(operation):
     assert [call.path for call in trace.calls] == ["fallback"]
 
 
+def minimum_list(values):
+    return min(values)
+
+
+def maximum_list(values):
+    return max(values)
+
+
+@pytest.mark.parametrize("use_numba", [False, True])
+@pytest.mark.parametrize(
+    ("operation", "reverse", "iterable"),
+    [
+        (minimum, True, False),
+        (maximum, False, False),
+        (minimum_list, True, True),
+        (maximum_list, False, True),
+    ],
+)
+def test_selectors_return_the_original_winner(reg, operation, reverse, iterable, use_numba):
+    if use_numba:
+        pytest.importorskip("numba")
+    wrapped = unit_jit(operation, use_numba=use_numba)
+    # First a conversion collision, then a different winning position on a warm call.
+    for values in [(7.0, math.nextafter(7.0, math.inf)), (8.0, 3.0), (3.0, 3.0)]:
+        candidates = [reg.Quantity(x, "cm") for x in values]
+        if reverse:
+            candidates.reverse()
+        args = (candidates,) if iterable else candidates
+        expected = operation(*args)
+        with expect_execution(wrapped, "fallback"):
+            assert wrapped(*args) is expected
+
+
 @pytest.mark.parametrize("operation", [minimum, maximum, minimum_three])
-def test_compatible_selector_operands_stay_fast(operation):
+def test_selectors_keep_the_winners_storage_unit(operation):
     fast = unit_jit(operation)
     args = (1 * ureg.m, 200 * ureg.cm)
-    with expect_execution(fast):
-        assert fast(*args) == operation(*args)
+    with expect_execution(fast, "fallback"):
+        assert fast(*args) is operation(*args)
+
+
+@pytest.mark.parametrize("operation", [minimum, maximum, minimum_three, minimum_list, maximum_list])
+def test_plain_selector_operands_stay_fast(operation):
+    args = ([2, 1],) if operation in (minimum_list, maximum_list) else (2, 1)
+    wrapped = unit_jit(operation)
+    with expect_execution(wrapped):
+        assert wrapped(*args) == operation(*args)
 
 
 @pytest.mark.parametrize("operation", [sum_positional, sum_keyword])
@@ -353,6 +395,12 @@ def test_conversion_rewrite_does_not_inject_shadowable_names():
 
 def default_min(values, default):
     return min(values, default=default)
+
+
+def test_plain_selector_default_stays_fast():
+    wrapped = unit_jit(default_min, use_numba=False)
+    with expect_execution(wrapped):
+        assert wrapped([3, 5], 1) == 3
 
 
 def test_selector_default_is_not_confused_with_data_operand():

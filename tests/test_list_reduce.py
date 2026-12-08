@@ -1,11 +1,4 @@
-"""Tests for sum/min/max reducing a list[Quantity] inside @unit_jit functions.
-
-Root cause: the _KNOWN_CALLS handler for sum/min/max used _p (identity on
-first arg), so sum(rates) where rates was _ListReturn returned _ListReturn
-itself rather than the element unit.  The caller's return type then became
-_ListReturn instead of a pint.Unit, causing _wrap to misfire.
-Fix: _reduce() extracts the common element unit from a _ListReturn.
-"""
+"""Reductions over lists of quantities preserve the backend result and units."""
 
 from __future__ import annotations
 

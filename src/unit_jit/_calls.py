@@ -152,9 +152,17 @@ def _dimensionless_in(us: list[AbstractValue]) -> AbstractValue:
 def _numpy_dimensionless_in(us: list[AbstractValue]) -> AbstractValue:
     _dimensionless_in(us)
     return (
-        QuantityValue(us[0]._REGISTRY.dimensionless)
+        us[0].with_unit(us[0].registry.dimensionless)
         if us and isinstance(us[0], QuantityValue)
         else PLAIN
+    )
+
+
+def _numpy_angle(us: list[AbstractValue]) -> AbstractValue:
+    """The inverse ufuncs return radians for quantities and bare numbers for plain inputs."""
+    plain = _dimensionless_in(us)
+    return (
+        us[0].with_unit(us[0].registry.radian) if us and isinstance(us[0], QuantityValue) else plain
     )
 
 
@@ -175,10 +183,10 @@ def _mul2(us: list[AbstractValue]) -> AbstractValue:
 
 
 def _reduce(us: list[AbstractValue]) -> AbstractValue:
-    """Return element unit when reducing a list (sum/min/max), else first arg unit."""
+    """Return the element unit for a sum over a sequence."""
     result = us[0] if us else PLAIN
     if isinstance(result, SequenceValue):
-        # sum/min/max collapses a list to its common element unit
+        # A sum collapses a list to its common element unit.
         if not result.units:
             return PLAIN
         unit = result.units[0]
@@ -193,11 +201,13 @@ def _reduce(us: list[AbstractValue]) -> AbstractValue:
 
 
 def _select(us: list[AbstractValue]) -> AbstractValue:
-    if len(us) <= 1:
-        return _reduce(us)
-    result = us[0]
-    for operand in us[1:]:
-        result = _join(result, operand)
+    """min and max return the chosen operand, including its identity and stored units."""
+    if len(us) == 1 and isinstance(us[0], SequenceValue):
+        us = us[0].units
+    result = PLAIN
+    for operand in us:
+        if operand is not PLAIN:
+            result = _UNKNOWN
     return result
 
 
@@ -219,7 +229,8 @@ class Operation:
         """Bind admitted operands and apply the operation's unit rule."""
         values = [value for _, value in arguments]
         quantity_call = any(contains_quantity(value) for value in values)
-        if quantity_call:
+        # Selectors need the element schemas even for a single plain sequence.
+        if quantity_call or self.rule is _select:
             if self.contract is None:
                 raise _Unsupported("no verified quantity call contract")
             try:
@@ -263,6 +274,15 @@ _UFUNC_ARGUMENTS = contract(
     keywords=("where", "casting", "order", "dtype", "subok", "signature"),
 )
 
+_SELECTOR_ARGUMENTS = contract(
+    (),
+    variadic="values",
+    keywords=("key", "default"),
+    controls=("default",),
+    data=("values",),
+    allow_sequences=True,
+)
+
 # A missing contract explicitly restricts an operation to plain operands.
 FUNCTIONS = {
     "abs": Operation(_p, contract(("x",), positional_only=("x",))),
@@ -277,26 +297,8 @@ FUNCTIONS = {
         _reduce,
         contract(("iterable",), ("start",), positional_only=("iterable",), allow_sequences=True),
     ),
-    "min": Operation(
-        _select,
-        contract(
-            (),
-            variadic="values",
-            keywords=("key", "default"),
-            data=("values",),
-            allow_sequences=True,
-        ),
-    ),
-    "max": Operation(
-        _select,
-        contract(
-            (),
-            variadic="values",
-            keywords=("key", "default"),
-            data=("values",),
-            allow_sequences=True,
-        ),
-    ),
+    "min": Operation(_select, _SELECTOR_ARGUMENTS),
+    "max": Operation(_select, _SELECTOR_ARGUMENTS),
     "math.sqrt": Operation(_dimensionless_in, contract(("x",))),
     "math.exp": Operation(_dimensionless_in, contract(("x",))),
     "math.log": Operation(_dimensionless_in, contract(("x",))),
@@ -328,16 +330,16 @@ FUNCTIONS = {
     "np.sin": Operation(_numpy_dimensionless_in, _UFUNC_ARGUMENTS),
     "np.cos": Operation(_numpy_dimensionless_in, _UFUNC_ARGUMENTS),
     "np.tan": Operation(_numpy_dimensionless_in, _UFUNC_ARGUMENTS),
-    "np.arcsin": Operation(_numpy_dimensionless_in, _UFUNC_ARGUMENTS),
-    "np.arccos": Operation(_numpy_dimensionless_in, _UFUNC_ARGUMENTS),
-    "np.arctan": Operation(_numpy_dimensionless_in, _UFUNC_ARGUMENTS),
+    "np.arcsin": Operation(_numpy_angle, _UFUNC_ARGUMENTS),
+    "np.arccos": Operation(_numpy_angle, _UFUNC_ARGUMENTS),
+    "np.arctan": Operation(_numpy_angle, _UFUNC_ARGUMENTS),
     "np.arctan2": Operation(_d),
     "np.sinh": Operation(_numpy_dimensionless_in, _UFUNC_ARGUMENTS),
     "np.cosh": Operation(_numpy_dimensionless_in, _UFUNC_ARGUMENTS),
     "np.tanh": Operation(_numpy_dimensionless_in, _UFUNC_ARGUMENTS),
-    "np.arcsinh": Operation(_numpy_dimensionless_in, _UFUNC_ARGUMENTS),
-    "np.arccosh": Operation(_numpy_dimensionless_in, _UFUNC_ARGUMENTS),
-    "np.arctanh": Operation(_numpy_dimensionless_in, _UFUNC_ARGUMENTS),
+    "np.arcsinh": Operation(_numpy_angle, _UFUNC_ARGUMENTS),
+    "np.arccosh": Operation(_numpy_angle, _UFUNC_ARGUMENTS),
+    "np.arctanh": Operation(_numpy_angle, _UFUNC_ARGUMENTS),
     "np.sign": Operation(_d),
     "np.isfinite": Operation(_d),
     "np.isnan": Operation(_d),

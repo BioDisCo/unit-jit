@@ -420,8 +420,10 @@ def change_then_divide(pair, divisor):
 
 def test_fast_execution_failure_restores_updated_state_without_retry():
     pair = Pair()
-    with pytest.raises(ZeroDivisionError):
+    pair.x = 1.0 * ureg.m
+    with runtime.trace_execution() as trace, pytest.raises(ZeroDivisionError) as error:
         change_then_divide(pair, 0)
+    assert [(call.path, call.exception) for call in trace.calls] == [("fast", error.value)]
     assert_quantity(pair.x, 3 * ureg.m)
     assert_quantity(pair.y, 2 * ureg.m)
     assert not runtime._in_fast_zone()
