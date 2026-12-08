@@ -24,6 +24,11 @@ name = "unitAlgebraPython"
 path = "../src/unit_jit/_values.py"
 text = true
 
+[[input_file]]
+name = "inferrerPython"
+path = "../src/unit_jit/_inferrer.py"
+text = true
+
 [[lean_lib]]
 name = "UnitJitSource"
-needs = ["callRulesPython", "unitAlgebraPython"]
+needs = ["callRulesPython", "unitAlgebraPython", "inferrerPython"]

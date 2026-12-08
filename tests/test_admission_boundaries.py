@@ -179,9 +179,9 @@ def test_container_comparisons_preserve_implicit_identity(container, function, a
         assert wrapped(a, b) == expected
 
 
-def test_quantity_scalar_comparison_remains_fast():
+def test_quantity_scalar_comparison_uses_backend():
     wrapped = unit_jit(equal)
-    with expect_execution(wrapped):
+    with expect_execution(wrapped, "fallback"):
         assert wrapped(1 * ureg.m, 100 * ureg.cm)
 
 

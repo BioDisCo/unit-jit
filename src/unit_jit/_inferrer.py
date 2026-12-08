@@ -549,17 +549,7 @@ class _UnitInferrer:
         if isinstance(node, cst.Comparison):
             if any(isinstance(part.operator, (cst.Is, cst.IsNot)) for part in node.comparisons):
                 raise _Unsupported("identity comparisons require original objects")
-            left = self._expr(node.left)
-            for comparison in node.comparisons:
-                right = self._expr(comparison.comparator)
-                if isinstance(left, (SequenceValue, ObjectValue)) or isinstance(
-                    right, (SequenceValue, ObjectValue)
-                ):
-                    raise _Unsupported("container comparisons require original identity semantics")
-                if not _same_unit(left, right):
-                    raise _Unsupported("comparison requires compatible operands")
-                left = right
-            return PLAIN
+            return self._comparison_unit(node)
         if isinstance(node, cst.Attribute):
             return self._attr(node)
         if isinstance(node, cst.Call):
@@ -1022,6 +1012,13 @@ class _UnitInferrer:
             p = self._resolve_name(node.value)
             return f"{p}.{node.attr.value}" if p else node.attr.value
         return ""
+
+    def _comparison_unit(self, node: cst.Comparison) -> AbstractValue:
+        """Converting different stored magnitudes to base units can make them equal."""
+        plain = self._expr(node.left) is PLAIN
+        for part in node.comparisons:
+            plain = plain and self._expr(part.comparator) is PLAIN
+        return PLAIN if plain else _UNKNOWN
 
     def _binop(self, op: Any, left: Any, right: Any, right_node: Any = None) -> AbstractValue:
         result = self._binop_impl(op, left, right, right_node)

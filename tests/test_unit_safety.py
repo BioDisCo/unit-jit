@@ -295,8 +295,8 @@ def test_explicit_magnitude_conversion_stays_fast(func):
             assert func(value) == pytest.approx(func.__wrapped__(value))
 
 
-def test_compatible_comparison_stays_fast():
-    with expect_execution(compare):
+def test_compatible_comparison_uses_backend():
+    with expect_execution(compare, "fallback"):
         assert compare(2 * ureg.m, 300 * ureg.cm) == compare.__wrapped__(2 * ureg.m, 300 * ureg.cm)
 
 

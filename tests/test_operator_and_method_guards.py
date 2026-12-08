@@ -1,5 +1,6 @@
 """Operator semantics and actual quantity-method dispatch regression tests."""
 
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -144,10 +145,50 @@ def test_identity_of_input_containers_is_preserved():
         assert fast(value, value) is True
 
 
-def test_equality_still_strips_quantities(reg):
+def test_equality_preserves_backend_unit_conversion(reg):
     fast = unit_jit(equal)
-    with expect_execution(fast):
+    with expect_execution(fast, "fallback"):
         assert fast(reg.Quantity(2.0, "m"), reg.Quantity(200.0, "cm"))
+
+
+def less_than(a, b):
+    return a < b
+
+
+def choose_branch(a, b):
+    return 1 if a < b else 2
+
+
+def ordered(a, b, c):
+    return a < b < c
+
+
+@pytest.mark.parametrize("operation", [equal, less_than, choose_branch])
+@pytest.mark.parametrize("use_numba", [False, True])
+def test_comparison_preserves_adjacent_stored_magnitudes(reg, operation, use_numba):
+    if use_numba:
+        pytest.importorskip("numba")
+    a = reg.Quantity(7.0, "cm")
+    b = reg.Quantity(math.nextafter(7.0, math.inf), "cm")
+    assert a.to("m").magnitude == b.to("m").magnitude
+    fast = unit_jit(operation, use_numba=use_numba)
+    with expect_execution(fast, "fallback"):
+        assert fast(a, b) == operation(a, b)
+
+
+def test_plain_comparison_chain_stays_fast():
+    fast = unit_jit(ordered, use_numba=False)
+    with expect_execution(fast):
+        assert fast(1, 2, 3)
+
+
+@pytest.mark.parametrize("position", range(3))
+def test_comparison_chain_checks_each_operand(reg, position):
+    fast = unit_jit(ordered, use_numba=False)
+    args = [1, 2, 3]
+    args[position] = reg.Quantity(args[position], "dimensionless")
+    with expect_execution(fast, "fallback"):
+        assert fast(*args) == ordered(*args)
 
 
 def total(x):

@@ -256,8 +256,7 @@ controls and supported Numba calls remain fast.
 Floor division has a separate inference rule: plain operands retain fast
 execution, while quantity operands use backend execution for both `//` and
 `//=`. Identity comparisons use the original function before conversion,
-including chained comparisons and identity-dependent branches. Dimensional
-equality comparisons remain supported.
+including chained comparisons and identity-dependent branches. Quantity equality and ordering use backend execution so conversion cannot change a branch.
 
 Quantity method contracts now verify implementations, not only argument shapes.
 The supported quantity classes' methods and dispatch hooks are captured when
@@ -338,8 +337,7 @@ rules apply across explicit arguments, globals, plain helpers and cached plans:
   the current signature when defaults change. Restoring a cached implementation
   restores eligibility for fast execution.
 - Container comparisons use original execution: Python equality and ordering can
-  depend on element identity even without an explicit `is` expression. Compatible
-  scalar quantity comparisons remain accelerated.
+  depend on element identity even without an explicit `is` expression. Scalar quantity comparisons also use original execution to preserve the backend’s comparison of stored magnitudes.
 
 `test_admission_boundaries.py` tests these assumptions through direct and helper
 calls, positional and keyword defaults, partial application, cold and warmed

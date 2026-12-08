@@ -12,6 +12,8 @@ For known results, the exponent of each base dimension is the sum of the operand
 
 For floor division and remainder, Lean checks the Python admission rule for every pair of abstract operand identities. The rule admits stripped arithmetic only when both operands are plain. Backend comparisons cover `//`, `%` and their in-place forms on quantities. [Admission rule](UnitJitSource/QuotientAdmission.lean) · [Regression tests](../tests/test_operator_and_method_guards.py)
 
+For comparison chains, Lean reads the admission loop in `_UnitInferrer._comparison_unit`. For any finite chain and any partial operand classifier, the loop returns `PLAIN` exactly when the classifier returns `PLAIN` for the left operand and every following operand. Identity comparisons have a separate fallback guard. The regression uses adjacent binary64 magnitudes in centimetres that round to the same value in metres. [Comparison proof](UnitJitSource/ComparisonAdmission.lean) · [Regression tests](../tests/test_operator_and_method_guards.py)
+
 ## Checking the complete direct-read plan
 
 For `return speed.to(reg.km / reg.hour).magnitude`, an opt-in checker compares the prepared plan with the Python source. If the checker accepts and the registry stays stable during the call, the plan gives the same magnitude or conversion error as the backend. The proof assumes the Python bridge faithfully represents the running plan.
