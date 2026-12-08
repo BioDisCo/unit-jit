@@ -6,7 +6,9 @@ Lean proves that the supported scalar sums, products and counted loops preserve 
 
 ## Proofs about the Python implementation
 
-Lean reads two unit-inference rules directly from [`_calls.py`](../src/unit_jit/_calls.py) with the [shared Python semantics](https://github.com/BioDisCo/language-semantics/tree/python-lean-v0.1.0/python-lean). For every argument list, `_p` preserves the first argument’s unit, or returns `PLAIN` for an empty list. With two or more arguments, `_mul2` passes the first two units in order to `_unit_mul` and propagates its result. With fewer arguments, it uses `_p`. The latter proof assumes the supplied behavior of `_unit_mul`. Lake tracks the Python file so editing either function rechecks its theorem. [Source proofs](UnitJitSource/CallRules.lean)
+Lean reads `_p`, `_mul2`, `_unit_mul` and `_unit_div` directly from the production Python files. For every scalar operand (plain, unknown, or a known unit), multiplication and division preserve the plain-operand rules and return unknown when an operand is unknown or a modeled backend operation raises an ordinary exception. `_p` preserves the first argument or returns `PLAIN` for an empty list. With at least two arguments, `_mul2` calls the extracted multiplication helper on the first two in source order. Otherwise it uses `_p`. [Call rules](UnitJitSource/CallRules.lean) · [Unit algebra](UnitJitSource/UnitAlgebra.lean)
+
+For known results, the exponent of each base dimension is the sum of the operand exponents for multiplication and their ordered difference for division. In particular, a plain numerator negates the denominator’s exponents. The proof covers arbitrary rational exponents and assumes the stated dimension laws for successful backend operations, including registry construction and conversion to base units. This theorem concerns inferred units. It makes no precision claim about numerical magnitudes. [Pinned Python fragment](https://github.com/BioDisCo/language-semantics/tree/python-lean-v0.2.0/python-lean)
 
 ## Checking the complete direct-read plan
 

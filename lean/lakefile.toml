@@ -5,7 +5,7 @@ testDriver = "UnitJitTests"
 [[require]]
 name = "pythonLean"
 git = "https://github.com/BioDisCo/language-semantics.git"
-rev = "python-lean-v0.1.0"
+rev = "python-lean-v0.2.0"
 subDir = "python-lean"
 
 [[lean_lib]]
@@ -19,6 +19,11 @@ name = "callRulesPython"
 path = "../src/unit_jit/_calls.py"
 text = true
 
+[[input_file]]
+name = "unitAlgebraPython"
+path = "../src/unit_jit/_values.py"
+text = true
+
 [[lean_lib]]
 name = "UnitJitSource"
-needs = ["callRulesPython"]
+needs = ["callRulesPython", "unitAlgebraPython"]
